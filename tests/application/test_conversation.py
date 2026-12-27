@@ -4222,3 +4222,81 @@ async def test_clarification_handles_unreachable_piece_missing_piece_and_promoti
         )
     multi = await conversation.handle(OWNER, "д 1", context(5), ConversationState(rooks.id, rooks.revision))
     assert multi.speech.text == "Уточните: a1 d1 или e1 d1?" or multi.speech.text == "Уточните: e1 d1 или a1 d1?"
+
+
+@pytest.mark.parametrize("start_phrase", ["давай еще в шахматы", "давай начнем партию"])
+async def test_generic_start_phrases_confirm_before_resigning_saved_game_on_resume_prompt(
+    start_phrase: str,
+    session_factory: sessionmaker[Session],
+    offline_settings: Settings,
+) -> None:
+    with session_scope(session_factory) as session:
+        repo = GameRepository(session)
+        game = repo.create_game(OWNER, PlayerColor.WHITE)
+        game = repo.append_moves(game.id, OWNER, game.revision, ("e2e4", "e7e5"))
+
+    conversation = subject(session_factory, offline_settings)
+    prompt = await conversation.handle(OWNER, "", context(1, new=True))
+    assert prompt.state.pending_action is not None
+    assert prompt.state.pending_action.kind is CommandKind.CONTINUE
+
+    asked = await conversation.handle(OWNER, start_phrase, context(2), prompt.state)
+    assert "Начать новую партию и закончить текущую" in asked.speech.text
+    assert asked.state.pending_action is not None
+    assert asked.state.pending_action.kind is CommandKind.NEW_GAME
+    with session_scope(session_factory) as session:
+        still_active = GameRepository(session).load(game.id, OWNER)
+    assert still_active.status is GameStatus.ACTIVE
+
+
+async def test_addressed_color_fact_puzzle_color_and_active_game_dictation_guard(
+    session_factory: sessionmaker[Session],
+    offline_settings: Settings,
+) -> None:
+    conversation = subject(session_factory, offline_settings)
+
+    # Create an older finished game, then an active game with player moves.
+    with session_scope(session_factory) as session:
+        repo = GameRepository(session)
+        old = repo.create_game(OWNER, PlayerColor.WHITE)
+        repo.append_moves(old.id, OWNER, old.revision, ("f2f3", "e7e5", "g2g4", "d8h4"), status=GameStatus.FINISHED)
+        active = repo.create_game(OWNER, PlayerColor.WHITE)
+        active = repo.append_moves(active.id, OWNER, active.revision, ("e2e4", "e7e5"))
+
+    state = ConversationState(game_id=active.id, revision=active.revision)
+
+    # Addressed color question answers in active game.
+    color = await conversation.handle(OWNER, "алиса ты какими играешь", context(1), state)
+    assert "Вы играете белыми" in color.speech.text
+
+    # Asking to dictate the whole game mid-game does not silently jump to the older finished game.
+    dictate = await conversation.handle(OWNER, "продиктовать всю партию", context(2), state)
+    assert "Сейчас идет активная партия" in dictate.speech.text
+    assert "Ход 1." not in dictate.speech.text
+    assert dictate.state.game_id == active.id
+
+    # Opponent-move repeat routes through opponent reader, and turn query answers side to move.
+    opp_repeat = await conversation.handle(OWNER, "повтори еще раз ход твой", context(3), state)
+    assert "e7" in opp_repeat.speech.text and "e5" in opp_repeat.speech.text
+    turn_q = await conversation.handle(OWNER, "у кого сейчас ход", context(4), state)
+    assert "белых" in turn_q.speech.text
+
+    # Open a puzzle where it is Black's turn while the underlying game is White's:
+    # asking color answers Black (the puzzle's side), and underlying game is untouched.
+    opened = await conversation.handle(OWNER, "решить задачу", context(5), state)
+    open_puzzle = PuzzleService(session_factory).find_open(OWNER)
+    assert open_puzzle is not None
+    expected_side = "белыми" if open_puzzle.board().turn == chess.WHITE else "черными"
+    puzzle_color = await conversation.handle(OWNER, "ты какими ходишь", context(6), opened.state)
+    assert f"Вы играете {expected_side}" in puzzle_color.speech.text
+    with session_scope(session_factory) as session:
+        unchanged = GameRepository(session).load(active.id, OWNER)
+    assert (unchanged.moves, unchanged.revision) == (active.moves, active.revision)
+
+    # Brand-new active game with 0 moves still does not silently dictate an older finished game.
+    fresh = await conversation.handle(OWNER, "новая игра", context(20), state)
+    fresh_confirm = await conversation.handle(OWNER, "да", context(21), fresh.state)
+    fresh_dictate = await conversation.handle(OWNER, "продиктовать всю партию", context(22), fresh_confirm.state)
+    assert "ходов еще не было" in fresh_dictate.speech.text
+    assert "Ход 1." not in fresh_dictate.speech.text
+    assert fresh_dictate.state.game_id == fresh_confirm.state.game_id

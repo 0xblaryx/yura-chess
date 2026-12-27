@@ -348,6 +348,13 @@ _CHESS_WORD = re.compile(r"\bшахмат\w*\b")
 _RULES_WORD = re.compile(r"\b(?:правил|основ)\w*\b")
 _HOW_TO_PLAY = re.compile(r"\bкак\b(?: \w+){0,3} \bигра\w*\b")
 _LEARN_TO_PLAY = re.compile(r"(?:\bнауч\w*\b|\bне умею\b).*\bигра\w*\b")
+_CAPABILITIES_MENU = re.compile(
+    r"^(?:(?:алиса|алис|юра) )?(?:а )?"
+    r"(?:что ты еще (?:умеешь|можешь)(?: делать)?|"
+    r"какие (?:у тебя )?(?:есть )?режимы(?: (?:игры|шахмат))?|"
+    r"у тебя есть (?:какой нибудь )?режим(?: (?:игры|шахмат))?)"
+    r"(?: (?:алиса|алис|юра))?$"
+)
 
 
 def is_rules_request(text: str) -> bool:
@@ -367,6 +374,8 @@ def answer_help(utterance: str, mode: HelpMode, state: HelpState | None = None) 
     normalized = normalize(utterance)
     if is_rules_request(normalized.text):
         return _render(HelpTopic.RULES, 0, mode)
+    if _CAPABILITIES_MENU.fullmatch(normalized.text):
+        return _menu(mode)
     words = [word for word in normalized.words if word not in _TRIGGER_WORDS]
     topic = _match_topic(words)
     if topic is not None:

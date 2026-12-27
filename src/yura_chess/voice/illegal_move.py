@@ -35,6 +35,14 @@ _GEOMETRY_HINTS: dict[int, str] = {
 }
 
 _PROMOTION_PIECES: dict[str, int] = {"q": chess.QUEEN, "r": chess.ROOK, "b": chess.BISHOP, "n": chess.KNIGHT}
+_PIECE_LETTERS: dict[str, int] = {
+    "P": chess.PAWN,
+    "N": chess.KNIGHT,
+    "B": chess.BISHOP,
+    "R": chess.ROOK,
+    "Q": chess.QUEEN,
+    "K": chess.KING,
+}
 
 
 class IllegalReason(StrEnum):
@@ -67,6 +75,14 @@ def explain(recognized: RecognizedMove, board: chess.Board) -> Explanation:
     """Explain why `recognized` is not a legal move in `board`."""
     if recognized.castle_short or recognized.castle_long:
         return _explain_castling(board, kingside=recognized.castle_short)
+    if recognized.en_passant and recognized.destination is None:
+        pseudo_ep = [move for move in board.pseudo_legal_moves if board.is_en_passant(move)]
+        if len(pseudo_ep) == 1 and pseudo_ep[0] not in board.legal_moves:
+            return _explain_king_safety(board, pseudo_ep[0])
+        return Explanation(
+            IllegalReason.EN_PASSANT,
+            "Взять на проходе можно только сразу после хода соседней пешки на два поля.",
+        )
 
     destination = _parse_square(recognized.destination)
     if destination is None:
@@ -118,7 +134,7 @@ def explain(recognized: RecognizedMove, board: chess.Board) -> Explanation:
 
 def explain_named_opponent_piece(recognized: RecognizedMove, board: chess.Board) -> Explanation | None:
     """A lone square that holds the opponent's piece of the named kind: the player took the wrong side."""
-    if recognized.piece is None or recognized.destination is None:
+    if recognized.capture or recognized.piece is None or recognized.destination is None:
         return None
     if recognized.source or recognized.source_file or recognized.source_rank:
         return None
@@ -139,14 +155,49 @@ def explain_named_opponent_piece(recognized: RecognizedMove, board: chess.Board)
 
 def _explain_pseudo_legal(recognized: RecognizedMove, board: chess.Board, move: chess.Move) -> Explanation:
     """The move itself is legal, so the utterance described something else wrong."""
+    destination = _name(move.to_square)
+    if recognized.en_passant and not board.is_en_passant(move):
+        return Explanation(
+            IllegalReason.EN_PASSANT,
+            "Взять на проходе можно только сразу после хода соседней пешки на два поля.",
+            source=_name(move.from_square),
+            destination=destination,
+        )
     if recognized.capture and not board.is_capture(move):
-        destination = _name(move.to_square)
         return Explanation(
             IllegalReason.NO_CAPTURE,
             f"На поле {destination} брать некого.",
             source=_name(move.from_square),
             destination=destination,
         )
+    if recognized.captured_piece is not None and board.is_capture(move):
+        is_ep = board.is_en_passant(move)
+        actual_type = chess.PAWN if is_ep else board.piece_type_at(move.to_square)
+        spec = recognized.captured_piece
+        named_color = (chess.WHITE if spec[0] == "w" else chess.BLACK) if len(spec) == 2 else None
+        named_type = _PIECE_LETTERS.get(spec[-1])
+        victim_square = (
+            _name(chess.square(chess.square_file(move.to_square), chess.square_rank(move.from_square)))
+            if is_ep
+            else destination
+        )
+        if named_color is not None and named_color == board.turn:
+            side = "белыми" if board.turn == chess.WHITE else "черными"
+            own_color = "белые" if board.turn == chess.WHITE else "черные"
+            return Explanation(
+                IllegalReason.NO_CAPTURE,
+                f"Вы играете {side} и не можете брать {own_color} фигуры.",
+                source=_name(move.from_square),
+                destination=destination,
+            )
+        if actual_type is not None and named_type is not None and actual_type != named_type:
+            return Explanation(
+                IllegalReason.NO_CAPTURE,
+                f"На поле {victim_square} стоит {_PIECE_NAMES[actual_type]} соперника, "
+                f"а не {_PIECE_NAMES[named_type]}.",
+                source=_name(move.from_square),
+                destination=destination,
+            )
     if recognized.promotion:
         return Explanation(
             IllegalReason.PROMOTION,

@@ -2665,3 +2665,354 @@ def test_unnumbered_back_phrases_do_not_hijack_position_query(utterance: str) ->
     routed = route(utterance, chess.Board())
 
     assert routed.kind is not CommandKind.POSITION_QUERY
+
+
+@pytest.mark.parametrize(
+    ("fen", "utterance", "expected_uci"),
+    [
+        ("r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 0 1", "слон c 4 берет пешку f 7", "c4f7"),
+        ("r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 0 1", "слон берет пешку на f 7", "c4f7"),
+        ("r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 0 1", "слон c 4 берет пешку f 7 шах", "c4f7"),
+        ("Q1q1k3/8/8/8/8/8/8/4K3 w - - 0 1", "ферзь на а 8 берет ферзя на ц 8", "a8c8"),
+        ("Q1q1k3/8/8/8/8/8/8/4K3 w - - 0 1", "ферзь берет ферзя ц 8", "a8c8"),
+        ("4k3/8/8/6p1/8/5N2/8/4K3 w - - 0 1", "алиса конь с f 3 бьет пешку ж 5", "f3g5"),
+        ("4k3/8/8/6p1/8/5N2/8/4K3 w - - 0 1", "конь бьет пешку на ж 5", "f3g5"),
+        ("r3k3/1Q6/8/8/8/8/8/4K3 w - - 0 1", "ферзь b 7 берет ладью на a 8", "b7a8"),
+        ("4k3/8/8/8/8/8/1r6/K7 w - - 0 1", "алиса король бьет ладью на b 2", "a1b2"),
+        ("4k3/1b6/P7/8/8/8/8/4K3 w - - 0 1", "пешка а 6 берет слона б 7", "a6b7"),
+        ("3rk3/2P5/8/8/8/8/8/4K3 w - - 0 1", "пешка c 7 берет ладью d 8 ферзь", "c7d8q"),
+        ("4k3/8/8/8/8/2n5/1p6/2Q1K3 b - - 0 1", "пешка б 2 берет ферзя ц 1 ферзь", "b2c1q"),
+    ],
+)
+def test_named_captures_with_victim_piece_resolve_accurately(fen: str, utterance: str, expected_uci: str) -> None:
+    routed = route(utterance, chess.Board(fen))
+
+    assert routed.kind is CommandKind.MOVE
+    assert routed.move == expected_uci
+
+
+def test_named_capture_guards_wrong_victim_negation_trailing_claim_and_split_turn() -> None:
+    from yura_chess.presentation.move_speech import describe_move
+    from yura_chess.voice.illegal_move import IllegalReason
+
+    # Wrong named victim on destination square -> specific illegal explanation, never plays move.
+    bishop_board = chess.Board("r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 0 1")
+    wrong_victim = route("слон c 4 берет ферзя f 7", bishop_board)
+    assert wrong_victim.kind is CommandKind.ILLEGAL_MOVE
+    assert wrong_victim.move is None
+    assert wrong_victim.explanation is not None
+    assert wrong_victim.explanation.reason is IllegalReason.NO_CAPTURE
+    assert "стоит пешка соперника, а не ферзь" in wrong_victim.explanation.text
+
+    # Trailing capture claim on a quiet move must NEVER fall back via focused matching.
+    quiet_claim = route("е 2 е 4 берет ферзя", chess.Board())
+    assert quiet_claim.kind is not CommandKind.MOVE
+
+    # Negated captures (with or without a victim noun) must NEVER play a move.
+    for negated_phrase, board_case in (
+        ("слон c 4 не берет пешку f 7", bishop_board),
+        ("слон c 4 не берет f 7", bishop_board),
+        ("слон c 4 берет не пешку f 7", bishop_board),
+        ("слон c 4 берет пешку не на f 7", bishop_board),
+        ("не бери слоном с c 4 на f 7", bishop_board),
+        ("е 2 не берет е 4", chess.Board()),
+        ("может ли слон c 4 взять пешку f 7", bishop_board),
+        ("могу ли я слоном с c 4 взять пешку на f 7", bishop_board),
+    ):
+        negated = route(negated_phrase, board_case)
+        assert negated.kind is not CommandKind.MOVE, negated_phrase
+
+    # Split-turn capture on BOTH sides of the turn boundary plays c4f7, NOT competing pawn g6f7.
+    split_board = chess.Board("4k3/5p2/6P1/8/2B5/8/8/4K3 w - - 0 1")
+    first = route("слон c 4", split_board)
+    assert first.kind is CommandKind.CLARIFY and first.clarification is not None
+    second = route("берет пешку f 7", split_board, pending=first.clarification)
+    assert second.kind is CommandKind.MOVE
+    assert second.move == "c4f7"
+
+    first_with_verb = route("слон c 4 берет", split_board)
+    assert first_with_verb.kind is CommandKind.CLARIFY and first_with_verb.clarification is not None
+    second_victim = route("пешку f 7", split_board, pending=first_with_verb.clarification)
+    assert second_victim.kind is CommandKind.MOVE
+    assert second_victim.move == "c4f7"
+
+    # Victim-plus-destination after a capture verb («слон c4 берет» -> «слона f7») is read
+    # contextually as a wrong victim (pawn stands on f7), never as attacker restatement.
+    wrong_victim_after_verb = route("слона f 7", split_board, pending=first_with_verb.clarification)
+    assert wrong_victim_after_verb.kind is CommandKind.ILLEGAL_MOVE
+    assert wrong_victim_after_verb.move is None
+
+    # Combined fallback must also preserve earlier source-file constraints
+    # («пешка эф берет пешку» -> «пешка берет пешку f7» must not play g6f7).
+    f_file_prior = route("пешка эф берет пешку", split_board)
+    assert f_file_prior.kind is CommandKind.CLARIFY and f_file_prior.clarification is not None
+    wrong_file_restate = route("пешка берет пешку f 7", split_board, pending=f_file_prior.clarification)
+    assert wrong_file_restate.kind is not CommandKind.MOVE
+
+    # Complete restatements (both full and short) resolve instead of looping.
+    for restatement in ("слон c 4 берет пешку f 7", "слон берет пешку f 7"):
+        restated = route(restatement, split_board, pending=first_with_verb.clarification)
+        assert restated.kind is CommandKind.MOVE, restatement
+        assert restated.move == "c4f7", restatement
+
+    # Negated destination during clarification («слон c4 берет» -> «не на f7») never executes.
+    neg_dest = route("не на f 7", split_board, pending=first_with_verb.clarification)
+    assert neg_dest.kind is not CommandKind.MOVE
+
+    # Incomplete split-turn capture («слон» -> «берет пешку») stays CLARIFY and keeps combined context.
+    bare_bishop = route("слон", split_board)
+    assert bare_bishop.kind is CommandKind.CLARIFY and bare_bishop.clarification is not None
+    incomplete_cap = route("берет пешку", split_board, pending=bare_bishop.clarification)
+    assert incomplete_cap.kind is CommandKind.CLARIFY
+    assert incomplete_cap.clarification is not None
+    assert incomplete_cap.clarification.heard == "слон берет пешку"
+    # Third-turn quiet square after «слон» -> «берет пешку» must NOT drop the capture constraint and play c4d5.
+    quiet_third = route("d 5", split_board, pending=incomplete_cap.clarification)
+    assert quiet_third.kind is CommandKind.ILLEGAL_MOVE
+    assert quiet_third.move is None
+
+    finished_cap = route("f 7", split_board, pending=incomplete_cap.clarification)
+    assert finished_cap.kind is CommandKind.MOVE
+    assert finished_cap.move == "c4f7"
+
+    # Split-turn capture with an intervening color adjective classifies the victim
+    # accurately for BOTH «слон c4» and bare «слон» priors: matching pawn resolves c4f7,
+    # mismatched bishop returns ILLEGAL_MOVE (never executes c4f7 or competing pawn g6f7).
+    for prior_clar in (first.clarification, bare_bishop.clarification):
+        valid_adj = route("берет черную пешку f 7", split_board, pending=prior_clar)
+        assert valid_adj.kind is CommandKind.MOVE
+        assert valid_adj.move == "c4f7"
+
+        wrong_adj = route("берет черного слона f 7", split_board, pending=prior_clar)
+        assert wrong_adj.kind is CommandKind.ILLEGAL_MOVE
+        assert wrong_adj.move is None
+
+        wrong_color = route("берет белую пешку f 7", split_board, pending=prior_clar)
+        assert wrong_color.kind is CommandKind.ILLEGAL_MOVE
+        assert wrong_color.move is None
+
+        neg_victim = route("берет не пешку f 7", split_board, pending=prior_clar)
+        assert neg_victim.kind is not CommandKind.MOVE
+
+    # Standalone wrong victim color («слон c4 берет белую пешку f7» when White moves) is rejected.
+    standalone_wrong_color = route("слон c 4 берет белую пешку f 7", split_board)
+    assert standalone_wrong_color.kind is CommandKind.ILLEGAL_MOVE
+    assert standalone_wrong_color.move is None
+    assert standalone_wrong_color.explanation is not None
+    assert "не можете брать белые фигуры" in standalone_wrong_color.explanation.text
+
+    # Previously named wrong victim («слон берет ферзя» -> «слон c4 f7») must NOT drop the victim constraint.
+    wrong_victim_prior = route("слон берет ферзя", split_board)
+    assert wrong_victim_prior.kind is CommandKind.CLARIFY and wrong_victim_prior.clarification is not None
+    restated_drop_victim = route("слон c 4 f 7", split_board, pending=wrong_victim_prior.clarification)
+    assert restated_drop_victim.kind is not CommandKind.MOVE
+
+    # Low-confidence legal split-turn capture («слон» -> «берет пешку f7» at threshold 0.9)
+    # asks for clarification instead of reporting an illegal move.
+    low_conf = route("берет пешку f 7", split_board, pending=bare_bishop.clarification, confidence_threshold=0.9)
+    assert low_conf.kind is CommandKind.CLARIFY
+    assert low_conf.clarification is not None
+    assert low_conf.clarification.candidates == ("c4f7",)
+
+    # Failed split-turn capture («слон c4» -> «берет ферзя f7») must NOT fall through to pawn g6f7.
+    bad_second = route("берет ферзя f 7", split_board, pending=first.clarification)
+    assert bad_second.kind is CommandKind.ILLEGAL_MOVE
+    assert bad_second.move is None
+
+    # Round-trip describe_move() captures (full and short) through route().
+    from yura_chess.domain.preferences import NotationStyle
+
+    for move_uci in ("c4f7", "f3e5"):
+        mv = chess.Move.from_uci(move_uci)
+        for style in (NotationStyle.FULL, NotationStyle.SHORT):
+            spoken = describe_move(bishop_board, mv, notation=style).text
+            rt = route(spoken, bishop_board)
+            assert rt.kind is CommandKind.MOVE, spoken
+            assert rt.move == move_uci, spoken
+
+
+@pytest.mark.parametrize(
+    ("fen", "utterance", "expected_uci"),
+    [
+        ("7k/3P4/8/8/8/8/8/4K3 w - - 0 1", "д 7 д 8 пешка превращается в ферзя", "d7d8q"),
+        ("7k/3P4/8/8/8/8/8/4K3 w - - 0 1", "пешка д 7 д 8 превращается в ладью", "d7d8r"),
+        ("7k/3P4/8/8/8/8/8/4K3 w - - 0 1", "д 7 д 8 пешка превращается в слона", "d7d8b"),
+        ("7k/3P4/8/8/8/8/8/4K3 w - - 0 1", "д 7 д 8 пешка превращается в коня", "d7d8n"),
+        ("4k3/8/8/8/8/8/3p4/7K b - - 0 1", "д 2 д 1 пешка превращается в ферзя", "d2d1q"),
+        ("3r3k/2P1P3/8/8/8/8/8/4K3 w - - 0 1", "c 7 d 8 пешка превращается в ферзя", "c7d8q"),
+    ],
+)
+def test_standalone_pawn_promotion_wording_resolves(fen: str, utterance: str, expected_uci: str) -> None:
+    routed = route(utterance, chess.Board(fen))
+
+    assert routed.kind is CommandKind.MOVE
+    assert routed.move == expected_uci
+
+
+def test_promotion_answers_and_contradiction_guards() -> None:
+    promo_board = chess.Board("7k/3P4/8/8/8/8/8/4K3 w - - 0 1")
+    pending = route("пешка д 7 д 8", promo_board).clarification
+    assert pending is not None
+
+    for phrase, expected in (
+        ("превратить пешку в ферзя", "d7d8q"),
+        ("алиса преврати пешку в ферзя", "d7d8q"),
+        ("превратить ферзя", "d7d8q"),
+        ("пешку в ладью", "d7d8r"),
+        ("в слона", "d7d8b"),
+        ("конь", "d7d8n"),
+    ):
+        answered = route(phrase, promo_board, pending=pending)
+        assert answered.kind is CommandKind.MOVE, phrase
+        assert answered.move == expected, phrase
+
+    # Negated, interrogative, or refused promotion phrases MUST NEVER apply a promotion.
+    for rejected in (
+        "не превращай пешку в ферзя",
+        "можно ли превратить пешку в ферзя",
+        "как превратить пешку в ферзя",
+        "почему пешка превращается в ферзя",
+        "пешку в ферзя не надо",
+        "не ферзя",
+    ):
+        refused = route(rejected, promo_board, pending=pending)
+        assert refused.kind is not CommandKind.MOVE, rejected
+
+    # Negated standalone promotions must never execute.
+    for neg_phrase in (
+        "д 7 д 8 пешка превращается не в ферзя",
+        "д 7 д 8 пешка не становится ферзем",
+        "д 7 д 8 преврати пешку не в ферзя",
+    ):
+        neg_promo = route(neg_phrase, promo_board)
+        assert neg_promo.kind is not CommandKind.MOVE, neg_phrase
+
+    # Contradictory moving piece must never fall back to g1f3.
+    contradiction = route("конь g 1 f 3 пешка превращается в ферзя", chess.Board())
+    assert contradiction.kind is not CommandKind.MOVE
+
+
+def test_bare_and_coordinate_en_passant_resolution_and_diagnostics() -> None:
+    from yura_chess.voice.illegal_move import IllegalReason
+
+    # Single legal en passant resolves bare and coordinate-bearing commands.
+    single_ep = chess.Board("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1")
+    for phrase in (
+        "мой ход взятие на проходе",
+        "взятие на проходе",
+        "беру на проходе",
+        "пешка е 5 берет пешку д 6 на проходе",
+    ):
+        routed = route(phrase, single_ep)
+        assert routed.kind is CommandKind.MOVE, phrase
+        assert routed.move == "e5d6", phrase
+
+    # Split-turn en passant preserves the EN_PASSANT constraint («пешка e5 на проходе» -> «e6» never plays quiet e5e6).
+    ep_pending = route("пешка е 5 на проходе", single_ep)
+    assert ep_pending.kind is CommandKind.CLARIFY and ep_pending.clarification is not None
+    quiet_ep_follow = route("е 6", single_ep, pending=ep_pending.clarification)
+    assert quiet_ep_follow.kind is CommandKind.ILLEGAL_MOVE
+    assert quiet_ep_follow.move is None
+    valid_ep_follow = route("д 6", single_ep, pending=ep_pending.clarification)
+    assert valid_ep_follow.kind is CommandKind.MOVE
+    assert valid_ep_follow.move == "e5d6"
+
+    # Pinned e5 pawn with competing legal c5 en passant: «пешка e5 на проходе» -> «пешка берет пешку на d6»
+    # must NOT drop the pinned e5 source constraint and execute c5d6.
+    pinned_vs_free_ep = chess.Board("k3r3/8/8/2PpP3/8/8/8/4K3 w - d6 0 2")
+    pinned_prior = route("пешка е 5 на проходе", pinned_vs_free_ep)
+    assert pinned_prior.kind is CommandKind.CLARIFY and pinned_prior.clarification is not None
+    wrong_pawn_ep = route("пешка берет пешку на д 6", pinned_vs_free_ep, pending=pinned_prior.clarification)
+    assert wrong_pawn_ep.kind is not CommandKind.MOVE
+
+    # Two legal en passant captures ask for clarification with both candidates.
+    double_ep = chess.Board("4k3/8/8/2PpP3/8/8/8/4K3 w - d6 0 1")
+    ambig = route("мой ход взятие на проходе", double_ep)
+    assert ambig.kind is CommandKind.CLARIFY
+    assert ambig.clarification is not None
+    assert set(ambig.clarification.candidates) == {"c5d6", "e5d6"}
+
+    # Expired en passant rights give specific EN_PASSANT explanation.
+    no_ep = chess.Board("4k3/8/8/3pP3/8/8/8/4K3 w - - 0 1")
+    expired = route("мой ход взятие на проходе", no_ep)
+    assert expired.kind is CommandKind.ILLEGAL_MOVE
+    assert expired.explanation is not None
+    assert expired.explanation.reason is IllegalReason.EN_PASSANT
+
+    # Pinned pawn with pseudo-legal en passant gives king-safety explanation instead of expired rights.
+    pinned_ep = chess.Board("k3r3/8/8/3pP3/8/8/8/4K3 w - d6 0 2")
+    pinned = route("взятие на проходе", pinned_ep)
+    assert pinned.kind is CommandKind.ILLEGAL_MOVE
+    assert pinned.explanation is not None
+    assert pinned.explanation.reason is IllegalReason.LEAVES_KING_IN_CHECK
+
+    # Wrong victim named in en passant names the actual captured pawn's square (d5, not empty d6).
+    wrong_ep_victim = route("пешка е 5 берет ферзя д 6 на проходе", single_ep)
+    assert wrong_ep_victim.kind is CommandKind.ILLEGAL_MOVE
+    assert wrong_ep_victim.explanation is not None
+    assert "На поле d5 стоит пешка соперника, а не ферзь" in wrong_ep_victim.explanation.text
+
+    # Ordinary capture claimed as «на проходе» (or asked as a rule question) must NOT execute e4d5.
+    ordinary_cap = chess.Board("4k3/8/8/3p4/4P3/8/8/4K3 w - - 0 1")
+    false_ep = route("пешка е 4 берет пешку д 5 на проходе", ordinary_cap)
+    assert false_ep.kind is CommandKind.ILLEGAL_MOVE
+    assert false_ep.move is None
+    assert false_ep.explanation is not None
+    assert false_ep.explanation.reason is IllegalReason.EN_PASSANT
+    for q_ep in (
+        "можно ли взять на проходе с е 4 на д 5",
+        "как взять на проходе с е 4 на д 5",
+        "могу ли я взять на проходе с е 5 на д 6",
+    ):
+        question_ep = route(q_ep, single_ep if "е 5" in q_ep else ordinary_cap)
+        assert question_ep.kind is not CommandKind.MOVE, q_ep
+
+    # Multi-move sequence with en passant stays clarification in both orders.
+    for seq in ("взятие на проходе затем конь f 3", "конь f 3 затем взятие на проходе"):
+        multi = route(seq, single_ep)
+        assert multi.kind is CommandKind.CLARIFY, seq
+
+
+@pytest.mark.parametrize(
+    ("utterance", "expected_kind"),
+    [
+        ("повтори громче", CommandKind.REPEAT_REPLY),
+        ("алиса повтори еще раз громче", CommandKind.REPEAT_REPLY),
+        ("алиса повтори еще раз что ты сказала", CommandKind.REPEAT_REPLY),
+        ("повтори еще раз не понял", CommandKind.REPEAT_REPLY),
+        ("говори громче", CommandKind.UNKNOWN),
+        ("громче", CommandKind.PLATFORM),
+        ("повтори еще раз медленно", CommandKind.REPEAT_SLOW),
+        ("повтори задачу", CommandKind.PUZZLE),
+        ("повтори еще раз ход твой", CommandKind.POSITION_QUERY),
+        ("какой у тебя ход еще раз", CommandKind.POSITION_QUERY),
+        ("еще раз повтори ход", CommandKind.POSITION_QUERY),
+        ("повтори недавний ход", CommandKind.POSITION_QUERY),
+        ("я недавно ходил", CommandKind.UNKNOWN),
+        ("у кого сейчас ход", CommandKind.POSITION_QUERY),
+        ("кто сейчас ходит", CommandKind.POSITION_QUERY),
+        ("ты какими ходишь", CommandKind.GAME_FACT),
+        ("ты какими будешь играть", CommandKind.GAME_FACT),
+        ("алиса ты какими играешь", CommandKind.GAME_FACT),
+        ("продиктовать всю партию", CommandKind.REVIEW),
+        ("алиса повтори все ходы", CommandKind.REVIEW),
+        ("скажи всю игру", CommandKind.REVIEW),
+        ("скажи ходы всей игры", CommandKind.REVIEW),
+        ("скажи ходы партии", CommandKind.REVIEW),
+        ("скажи ходы игры", CommandKind.REVIEW),
+        ("подскажи все ходы", CommandKind.TRAINING),
+        ("не продиктовать партию", CommandKind.UNKNOWN),
+        ("скажи игры", CommandKind.UNKNOWN),
+        ("что ты еще умеешь делать", CommandKind.HELP),
+        ("какие у тебя есть режимы", CommandKind.HELP),
+        ("у тебя есть какой нибудь режим шахмат", CommandKind.HELP),
+        ("включи режим тренера", CommandKind.TRAINING),
+        ("режим задач", CommandKind.PUZZLE),
+        ("давай начнем партию", CommandKind.START),
+        ("давай еще в шахматы", CommandKind.START),
+    ],
+)
+def test_real_transcript_command_aliases_and_non_collisions(utterance: str, expected_kind: CommandKind) -> None:
+    routed = route(utterance, chess.Board())
+
+    assert routed.kind is expected_kind, utterance

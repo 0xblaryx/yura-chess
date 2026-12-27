@@ -207,3 +207,20 @@ def test_help_menu_and_puzzle_pages_keep_last_reply_inside_alice_state_limit(mod
         assert serialized is not None
         assert serialized.last_reply == answer.speech.spoken()
         assert len(serialized.model_dump_json(exclude_none=True).encode("utf-8")) <= STATE_LIMIT_BYTES
+
+
+@pytest.mark.parametrize(
+    "utterance",
+    [
+        "что ты еще умеешь делать",
+        "какие у тебя есть режимы",
+        "какие у тебя есть режимы юра",
+        "у тебя есть какой нибудь режим шахмат",
+    ],
+)
+def test_capability_and_mode_questions_open_help_menu_instead_of_unknown_topic(utterance: str) -> None:
+    answer = answer_help(utterance, HelpMode.GAME)
+
+    assert answer.state is not None
+    assert answer.state.topic is None
+    assert "Такого раздела" not in answer.speech.text

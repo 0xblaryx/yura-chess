@@ -150,7 +150,71 @@ _CAPTURES = frozenset(
     {"бьет", "бей", "бьем", "берет", "бери", "взять", "взял", "бьют", "съесть", "съел", "руби", "рубит"}
 )
 
-_PROMOTIONS = frozenset({"превращение", "превращаю", "превратить", "превращается", "становится", "ставлю"})
+_PROMOTIONS = frozenset(
+    {"превращение", "превращаю", "превращаем", "превратить", "преврати", "превращается", "становится", "ставлю"}
+)
+
+# Strict whole-utterance grammar for choosing the promotion piece while a
+# promotion clarification is open: negations and questions never match.
+_PROMOTION_ANSWER = re.compile(
+    r"^(?:(?:алиса|алис|юра) )?(?:пожалуйста )?"
+    r"(?:(?:преврат(?:и|ить|им)|превращ(?:аю|аем|ай)|став(?:ь|лю)) (?:пешку )?(?:в )?|пешку в |в )?"
+    r"(ферзь|ферзя|королева|королеву|ладья|ладью|слон|слона|конь|коня)"
+    r"(?: пожалуйста)?$"
+)
+
+# Anchored bare en-passant command: never matches rules questions or negations.
+_BARE_EN_PASSANT = re.compile(
+    r"^(?:(?:алиса|алис|юра) )?(?:пожалуйста )?"
+    r"(?:(?:мой ход|я хожу|давай|сделай|делаю) )*"
+    r"(?:взятие|беру|взять|возьму|бью) на проходе"
+    r"(?: пожалуйста)?$"
+)
+_EN_PASSANT_ASKED_OR_REFUSED = re.compile(
+    r"\b(?:что такое|что значит|это что|объясни\w*|расскажи\w*|"
+    r"как|можно|могу|может|можем|почему|правил\w*|не|без|вместо|отмен\w*)\b"
+)
+# Explicitly negated capture or promotion action: derived directly from the
+# capture and promotion vocabularies so negated commands never execute.
+_CAPTURE_VERB_WORDS = "|".join(sorted(_CAPTURES | {"беру", "бью", "возьму"}, key=len, reverse=True))
+_NEGATED_ACTION_WORDS = "|".join(
+    sorted(
+        _CAPTURES | _PROMOTIONS | {"беру", "бью", "возьму", "превращай", "превратим", "ставь"},
+        key=len,
+        reverse=True,
+    )
+)
+_PROMO_VERB_WORDS = "|".join(sorted(_PROMOTIONS | {"превращай", "превратим", "ставь"}, key=len, reverse=True))
+_NEGATED_MOVE_ACTION = re.compile(
+    rf"\bне (?:{_NEGATED_ACTION_WORDS})\b|"
+    rf"\b(?:{_CAPTURE_VERB_WORDS}) не\b|"
+    rf"\b(?:{_PROMO_VERB_WORDS})(?: пешк[ауие])? не (?:в )?(?:ферз|королев|ладь|слон|кон)\w*\b|"
+    r"\bне в (?:ферз|королев|ладь|слон|кон)\w*\b|"
+    r"\bне на\b"
+)
+# Only explicit color/ownership/demonstrative modifiers may sit between a
+# capture verb and the victim piece noun (e.g. «берет черную пешку»).
+_WHITE_VICTIM_MODIFIERS = frozenset({"белую", "белого", "белый", "белая"})
+_BLACK_VICTIM_MODIFIERS = frozenset({"черную", "черного", "черный", "черная"})
+_NEUTRAL_VICTIM_MODIFIERS = frozenset(
+    {
+        "твою",
+        "твоего",
+        "твой",
+        "твоя",
+        "вашу",
+        "вашего",
+        "ваш",
+        "ваша",
+        "чужую",
+        "чужого",
+        "вражескую",
+        "вражеского",
+        "эту",
+        "этого",
+    }
+)
+_VICTIM_MODIFIERS = _WHITE_VICTIM_MODIFIERS | _BLACK_VICTIM_MODIFIERS | _NEUTRAL_VICTIM_MODIFIERS
 
 # A promotion piece can be named without the word «превращение», but only in
 # the nominative/accusative and only on the last rank. Instrumental forms such
@@ -226,6 +290,16 @@ def normalize(text: str) -> Normalized:
     return Normalized(text=" ".join(words), words=words, signature=signature, unknown_words=unknown)
 
 
+def parse_promotion_answer(text: str) -> str | None:
+    """Return the promotion piece letter (q/r/b/n) for an explicit promotion answer, else None."""
+    cleaned = " ".join(_WORD.findall(text[:MAX_UTTERANCE_LENGTH].lower().replace("ё", "е").replace("-", " ")))
+    match = _PROMOTION_ANSWER.fullmatch(cleaned)
+    if match is None:
+        return None
+    letter = _PIECES.get(match.group(1))
+    return letter.lower() if letter in {"Q", "R", "B", "N"} else None
+
+
 def _notation_meant(match: str, words: tuple[str, ...]) -> bool:
     """«0-0» is notation anywhere; unseparated, only filler may surround it, so «счет 0 0» stays a score."""
     if "-" in match or "тире" in match:
@@ -271,12 +345,56 @@ def _tokenize(words: tuple[str, ...], lowered: str) -> tuple[Signature, tuple[st
         kind = TokenKind.CASTLE_LONG if long_side else TokenKind.CASTLE_SHORT
         return (Token(kind),), ()
 
+    joined = " ".join(words)
+    if _NEGATED_MOVE_ACTION.search(joined):
+        return (), tuple(words[:MAX_UNKNOWN_WORDS])
+    if _BARE_EN_PASSANT.fullmatch(joined):
+        return (Token(TokenKind.EN_PASSANT),), ()
+    if re.search(r"\bна проходе\b", joined) and _EN_PASSANT_ASKED_OR_REFUSED.search(joined):
+        return (), tuple(words[:MAX_UNKNOWN_WORDS])
+
     tokens: list[Token] = []
     unknown: list[str] = []
     promotion_announced = False
-    for index, word in enumerate(words):
+    en_passant_claimed = False
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if (
+            word == "на"
+            and index + 1 < len(words)
+            and words[index + 1] == "проходе"
+            and not _EN_PASSANT_ASKED_OR_REFUSED.search(joined)
+        ):
+            en_passant_claimed = True
+            index += 2
+            continue
         if word in _PIECES:
-            tokens.append(Token(TokenKind.PIECE, _PIECES[word]))
+            # Piece right after an unnegated capture verb (with at most one
+            # explicit color/ownership modifier like «черную») names the victim,
+            # once an attacker or source was already spoken.
+            modifier = (
+                words[index - 1]
+                if index >= 2 and words[index - 1] in _VICTIM_MODIFIERS and words[index - 2] in _CAPTURES
+                else None
+            )
+            directly_after_capture = (index > 0 and words[index - 1] in _CAPTURES) or modifier is not None
+            is_captured_victim = (
+                bool(tokens)
+                and tokens[-1].kind is TokenKind.CAPTURE
+                and directly_after_capture
+                and any(
+                    token.kind in (TokenKind.PIECE, TokenKind.SQUARE, TokenKind.FILE, TokenKind.RANK)
+                    for token in tokens[:-1]
+                )
+            )
+            if is_captured_victim:
+                color_prefix = (
+                    "w" if modifier in _WHITE_VICTIM_MODIFIERS else ("b" if modifier in _BLACK_VICTIM_MODIFIERS else "")
+                )
+                tokens.append(Token(TokenKind.CAPTURED_PIECE, f"{color_prefix}{_PIECES[word]}"))
+            else:
+                tokens.append(Token(TokenKind.PIECE, _PIECES[word]))
         elif word in _GLUED_PIECE_FILES and index + 1 < len(words) and words[index + 1] in _RANKS:
             piece, file = _GLUED_PIECE_FILES[word]
             tokens.append(Token(TokenKind.PIECE, piece))
@@ -304,17 +422,25 @@ def _tokenize(words: tuple[str, ...], lowered: str) -> tuple[Signature, tuple[st
             # Otherwise it is the preposition or conjunction it also spells;
             # dropping it silently keeps confidence intact.
         elif word in _CAPTURES:
-            tokens.append(Token(TokenKind.CAPTURE))
+            if index > 0 and words[index - 1] == "не":
+                if len(unknown) < MAX_UNKNOWN_WORDS:
+                    unknown.append(word)
+            else:
+                tokens.append(Token(TokenKind.CAPTURE))
         elif word in _PROMOTIONS:
             promotion_announced = True
         elif word not in _FILLER:
             if len(unknown) < MAX_UNKNOWN_WORDS:
                 unknown.append(word)
+        index += 1
 
     merged = _merge_squares(tokens)
     spoken = [word for word in words if word not in _FILLER]
     implicit_promotion = bool(spoken and spoken[-1] in _IMPLICIT_PROMOTION_PIECES and _final_rank(merged) in {"1", "8"})
-    return _mark_promotion(merged, promotion_announced or implicit_promotion), tuple(unknown)
+    signature = _mark_promotion(merged, explicit=promotion_announced, implicit=implicit_promotion)
+    if en_passant_claimed and signature:
+        signature = (*signature, Token(TokenKind.EN_PASSANT))
+    return signature, tuple(unknown)
 
 
 def _split_glued_ranks(words: tuple[str, ...]) -> tuple[tuple[str, ...], frozenset[int]]:
@@ -364,14 +490,32 @@ def _merge_squares(tokens: list[Token]) -> list[Token]:
     return merged
 
 
-def _mark_promotion(tokens: list[Token], announced: bool) -> Signature:
+def _mark_promotion(tokens: list[Token], *, explicit: bool, implicit: bool) -> Signature:
     """A piece named after the destination square is the promotion piece."""
-    if not announced:
+    if not (explicit or implicit):
         return tuple(tokens)
     if not tokens or tokens[-1].kind is not TokenKind.PIECE:
         return tuple(tokens)
-    if not any(token.kind is TokenKind.SQUARE for token in tokens[:-1]):
-        return tuple(tokens)
     if tokens[-1].value not in {"Q", "R", "B", "N"}:
+        return tuple(tokens)
+    # Explicit «d7 d8 пешка превращается в ферзя»: collapse the trailing pawn
+    # only when the destination is on rank 1/8 and no conflicting moving piece
+    # was named earlier.
+    if (
+        explicit
+        and len(tokens) >= 3
+        and tokens[-2] == Token(TokenKind.PIECE, "P")
+        and any(token.kind is TokenKind.SQUARE for token in tokens[:-2])
+        and _final_rank(tokens[:-2]) in {"1", "8"}
+    ):
+        earlier_pieces = {token.value for token in tokens[:-2] if token.kind is TokenKind.PIECE}
+        promo = Token(TokenKind.PROMOTION, tokens[-1].value.lower())
+        if not earlier_pieces:
+            return (Token(TokenKind.PIECE, "P"), *tokens[:-2], promo)
+        if earlier_pieces == {"P"}:
+            return (*tokens[:-2], promo)
+        # Contradictory moving piece (e.g. «конь g1 f3 пешка превращается в ферзя»): preserve as-is.
+        return tuple(tokens)
+    if not any(token.kind is TokenKind.SQUARE for token in tokens[:-1]):
         return tuple(tokens)
     return (*tokens[:-1], Token(TokenKind.PROMOTION, tokens[-1].value.lower()))

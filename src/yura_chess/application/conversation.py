@@ -739,6 +739,22 @@ class ConversationService:
             }
             and pending_confirmation is None
         ):
+            # Explicit «новая игра» answers the resume prompt directly; a generic
+            # START phrase («давай еще в шахматы») must confirm before resigning
+            # an unfinished game that already has player moves.
+            if (
+                routed.kind is CommandKind.START
+                and game is not None
+                and game.status is GameStatus.ACTIVE
+                and game.last_player_move_at is not None
+            ):
+                return ConversationReply(
+                    Speech.of("Начать новую партию и закончить текущую? Скажите «да» или «нет»."),
+                    replace(
+                        self._with_game(next_state, game),
+                        pending_action=PendingAction(CommandKind.NEW_GAME, utterance[:255]),
+                    ),
+                )
             return await self._start(
                 owner_key,
                 utterance,
@@ -1272,7 +1288,7 @@ class ConversationService:
                 self._with_game(next_state, game),
             )
         if routed.kind is CommandKind.GAME_FACT:
-            fact = answer_game_fact(utterance, board, game.player_color.to_chess())
+            fact = answer_game_fact(routed.addressed or utterance, board, game.player_color.to_chess())
             if fact is not None:
                 return ConversationReply(fact.speech, self._with_game(next_state, game))
         if routed.kind is CommandKind.POSITION_QUERY:
@@ -1443,6 +1459,10 @@ class ConversationService:
         if routed.kind is CommandKind.CLARIFY:
             pending = routed.clarification or prior.clarification
             return ConversationReply(self._clarification_speech(pending, board), replace(state, clarification=pending))
+        if routed.kind is CommandKind.GAME_FACT:
+            fact = answer_game_fact(routed.addressed or utterance, board, board.turn)
+            if fact is not None:
+                return ConversationReply(fact.speech, state)
         if routed.kind is CommandKind.POSITION_QUERY:
             answer = answer_position_query(
                 routed.addressed or utterance,
@@ -1480,6 +1500,27 @@ class ConversationService:
         deadline: float | None = None,
     ) -> ConversationReply:
         """Answer a question about a finished game; the game itself stays as it is."""
+        if (
+            request.question is ReviewQuestion.MOVES
+            and game is not None
+            and game.status is GameStatus.ACTIVE
+            and not (prior_state is not None and prior_state.reviewing)
+        ):
+            if game.moves:
+                return ConversationReply(
+                    Speech.of(
+                        "Сейчас идет активная партия. Чтобы услышать последний ход, скажите «последний ход», "
+                        "а всю партию я смогу продиктовать после её окончания."
+                    ),
+                    self._with_game(state, game),
+                )
+            return ConversationReply(
+                Speech.of(
+                    "В текущей партии ходов еще не было. Чтобы разобрать прошлую партию, "
+                    "сначала скажите «разбери партию»."
+                ),
+                self._with_game(state, game),
+            )
         reviewed = self._reviewable(owner_key, game)
         if reviewed is None:
             playing = game is not None and game.status is GameStatus.ACTIVE

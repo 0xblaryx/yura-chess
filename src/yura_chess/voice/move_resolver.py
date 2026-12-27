@@ -69,14 +69,36 @@ def resolve(normalized: Normalized, board: chess.Board) -> MoveResolution:
                 if previous is None or tier > previous[1]:
                     focused[move_uci] = (signature, tier)
         named_pieces = {token.value for token in normalized.signature if token.kind is TokenKind.PIECE}
-        if len(named_pieces) == 1:
-            named_piece = next(iter(named_pieces))
-            focused = {
-                move_uci: value for move_uci, value in focused.items() if _moving_piece(board, move_uci) == named_piece
-            }
-        elif named_pieces:
-            # Two different piece names for one move contradict each other outright.
+        piece_token_count = sum(1 for token in normalized.signature if token.kind is TokenKind.PIECE)
+        named_captured = {token.value for token in normalized.signature if token.kind is TokenKind.CAPTURED_PIECE}
+        named_promotions = {token.value for token in normalized.signature if token.kind is TokenKind.PROMOTION}
+        wants_capture = any(token.kind is TokenKind.CAPTURE for token in normalized.signature)
+        wants_en_passant = any(token.kind is TokenKind.EN_PASSANT for token in normalized.signature)
+        if (
+            len(named_pieces) > 1
+            or (wants_capture and piece_token_count > 1)
+            or len(named_captured) > 1
+            or len(named_promotions) > 1
+        ):
+            # Contradictory explicit claims for one move never fall back to a shorter slice.
             focused = {}
+        else:
+            named_piece = next(iter(named_pieces), None)
+            captured_piece = next(iter(named_captured), None)
+            promotion_piece = next(iter(named_promotions), None)
+            focused = {
+                move_uci: value
+                for move_uci, value in focused.items()
+                if _satisfies_constraints(
+                    board,
+                    move_uci,
+                    named_piece=named_piece,
+                    wants_capture=wants_capture,
+                    captured_piece=captured_piece,
+                    promotion_piece=promotion_piece,
+                    wants_en_passant=wants_en_passant,
+                )
+            }
         if not focused:
             return MoveResolution(ResolutionStatus.UNMATCHED, recognized=recognized)
         if len(focused) > 1:
@@ -114,6 +136,7 @@ def recognize(signature: Signature) -> RecognizedMove:
     files = [token.value for token in signature if token.kind is TokenKind.FILE]
     ranks = [token.value for token in signature if token.kind is TokenKind.RANK]
     pieces = [token.value for token in signature if token.kind is TokenKind.PIECE]
+    captured_pieces = [token.value for token in signature if token.kind is TokenKind.CAPTURED_PIECE]
     promotions = [token.value for token in signature if token.kind is TokenKind.PROMOTION]
     if len(squares) > 2:
         squares = []
@@ -125,6 +148,8 @@ def recognize(signature: Signature) -> RecognizedMove:
         destination=squares[-1] if squares else None,
         promotion=promotions[0] if promotions else None,
         capture=any(token.kind is TokenKind.CAPTURE for token in signature),
+        captured_piece=captured_pieces[0] if len(set(captured_pieces)) == 1 else None,
+        en_passant=any(token.kind is TokenKind.EN_PASSANT for token in signature),
         castle_short=any(token.kind is TokenKind.CASTLE_SHORT for token in signature),
         castle_long=any(token.kind is TokenKind.CASTLE_LONG for token in signature),
     )
@@ -145,6 +170,51 @@ def _moving_piece(board: chess.Board, move_uci: str) -> str | None:
     return piece.symbol().upper() if piece is not None else None
 
 
+def _captured_piece_letter(board: chess.Board, move: chess.Move) -> str | None:
+    if board.is_en_passant(move):
+        return "P"
+    target = board.piece_at(move.to_square)
+    return target.symbol().upper() if target is not None else None
+
+
+def _matches_captured_piece(board: chess.Board, move: chess.Move, spec: str) -> bool:
+    actual = _captured_piece_letter(board, move)
+    if actual is None:
+        return False
+    if len(spec) == 2:
+        enemy_color = "b" if board.turn == chess.WHITE else "w"
+        if spec[0] != enemy_color:
+            return False
+        return actual == spec[1]
+    return actual == spec
+
+
+def _satisfies_constraints(
+    board: chess.Board,
+    move_uci: str,
+    *,
+    named_piece: str | None,
+    wants_capture: bool,
+    captured_piece: str | None,
+    promotion_piece: str | None,
+    wants_en_passant: bool,
+) -> bool:
+    move = chess.Move.from_uci(move_uci)
+    if named_piece is not None and _moving_piece(board, move_uci) != named_piece:
+        return False
+    if wants_capture and not board.is_capture(move):
+        return False
+    if captured_piece is not None and not _matches_captured_piece(board, move, captured_piece):
+        return False
+    if promotion_piece is not None:
+        actual_promo = chess.piece_symbol(move.promotion) if move.promotion is not None else None
+        if actual_promo != promotion_piece:
+            return False
+    if wants_en_passant and not board.is_en_passant(move):
+        return False
+    return True
+
+
 def _focused_signatures(signature: Signature) -> tuple[Signature, ...]:
     """Move-shaped slices inside conversational speech, ordered as spoken.
 
@@ -161,7 +231,7 @@ def _focused_signatures(signature: Signature) -> tuple[Signature, ...]:
     whole_only = _has_destination_rank(signature)
     focused: list[Signature] = []
     for start in range(len(signature)):
-        for end in range(start + 2, min(len(signature), start + 5) + 1):
+        for end in range(start + 2, min(len(signature), start + 6) + 1):
             if whole_only and end != len(signature):
                 continue
             candidate = signature[start:end]
@@ -181,6 +251,8 @@ def _voice_forms(board: chess.Board, move: chess.Move) -> list[tuple[Signature, 
         castle: list[tuple[Signature, float]] = [((Token(kind),), _FULL_COORDINATES)]
         # Castling is also legal to speak as a plain king move.
         return castle + _plain_forms(board, move)
+    if board.is_en_passant(move):
+        return [((Token(TokenKind.EN_PASSANT),), _PIECE_DESTINATION)] + _plain_forms(board, move)
     return _plain_forms(board, move)
 
 
@@ -200,13 +272,24 @@ def _plain_forms(board: chess.Board, move: chess.Move) -> list[tuple[Signature, 
         ((Token(TokenKind.PIECE, letter),), _PIECE_DESTINATION),
         ((), _DESTINATION_ONLY),
     ]
-    # Naming the capture is optional, but claiming one where there is none is not.
-    middles: list[tuple[Token, ...]] = [(), (Token(TokenKind.CAPTURE),)] if board.is_capture(move) else [()]
+    # Naming the capture (and optionally the captured piece) is optional, but
+    # claiming a capture or wrong victim where none matches is never accepted.
+    if board.is_capture(move):
+        captured = _captured_piece_letter(board, move)
+        enemy_color = "b" if board.turn == chess.WHITE else "w"
+        middles: list[tuple[Token, ...]] = [(), (Token(TokenKind.CAPTURE),)]
+        if captured is not None:
+            middles.append((Token(TokenKind.CAPTURE), Token(TokenKind.CAPTURED_PIECE, captured)))
+            middles.append((Token(TokenKind.CAPTURE), Token(TokenKind.CAPTURED_PIECE, f"{enemy_color}{captured}")))
+    else:
+        middles = [()]
     # The promotion piece is never assumed: the form without it is shared by all
     # four promotions of one pawn, so leaving it unsaid stays ambiguous.
     tails: list[tuple[Token, ...]] = [()]
     if move.promotion:
         tails.append((Token(TokenKind.PROMOTION, chess.piece_symbol(move.promotion) or ""),))
+    if board.is_en_passant(move):
+        tails = [*tails, *(tuple((*tail, Token(TokenKind.EN_PASSANT))) for tail in tails)]
 
     forms: list[tuple[Signature, float]] = []
     for head, tier in heads:

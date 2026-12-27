@@ -21,6 +21,8 @@ class TokenKind(StrEnum):
     # and swallowed the destination file: it is where the move ends, not a source.
     DESTINATION_RANK = "destination_rank"
     CAPTURE = "capture"
+    CAPTURED_PIECE = "captured_piece"
+    EN_PASSANT = "en_passant"
     CASTLE_SHORT = "castle_short"
     CASTLE_LONG = "castle_long"
     PROMOTION = "promotion"
@@ -66,6 +68,8 @@ class RecognizedMove:
     destination: str | None = None
     promotion: str | None = None
     capture: bool = False
+    captured_piece: str | None = None
+    en_passant: bool = False
     castle_short: bool = False
     castle_long: bool = False
 
@@ -79,6 +83,7 @@ class RecognizedMove:
                 self.source_rank,
                 self.destination,
                 self.promotion,
+                self.en_passant,
                 self.castle_short,
                 self.castle_long,
             )

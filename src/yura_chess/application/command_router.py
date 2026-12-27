@@ -31,12 +31,13 @@ from yura_chess.presentation.position_speech import (
     MULTIPLE_MOVES,
     NUMBERED_MOVE,
     RANK_LINE,
+    TURN,
     WHOLE_BOARD_ONLY,
 )
 from yura_chess.voice.illegal_move import Explanation, IllegalReason, explain, explain_named_opponent_piece
 from yura_chess.voice.move_resolver import promotion_choice, recognize, resolve
-from yura_chess.voice.normalizer import MAX_UTTERANCE_LENGTH, normalize
-from yura_chess.voice.types import MoveResolution, Normalized, ResolutionStatus, TokenKind
+from yura_chess.voice.normalizer import MAX_UTTERANCE_LENGTH, normalize, parse_promotion_answer
+from yura_chess.voice.types import MoveResolution, Normalized, RecognizedMove, ResolutionStatus, TokenKind
 
 DEFAULT_CONFIDENCE_THRESHOLD = 0.7
 
@@ -349,6 +350,9 @@ _HELP_PATTERNS: tuple[tuple[CommandKind, re.Pattern[str]], ...] = (
             r"^(?:(?:алиса|юра|пожалуйста)\s+)*помоги(?:те)?(?:\s+(?:мне|пожалуйста|помогите))*$|"
             r"что ты (умеешь|можешь делать)|справка|справку|справке|как играть|"
             r"что еще ты умеешь|что ты можешь$|расскажи (?:мне )?о возможност\w*|"
+            r"^(?:а )?(?:что ты еще (?:умеешь|можешь)(?: делать)?|"
+            r"какие (?:у тебя )?(?:есть )?режимы(?: (?:игры|шахмат))?|"
+            r"у тебя есть (?:какой нибудь )?режим(?: (?:игры|шахмат))?)$|"
             r"какие команды|список команд|все команды|что можно сказать|какие еще (есть )?опции|^настройки$|"
             r"^что (?:мне )?делать$|как (?:с тобой )?играть|как (?:сделать|назвать) ход"
         ),
@@ -473,7 +477,8 @@ _CONVERSATION_PATTERNS: tuple[tuple[CommandKind, re.Pattern[str]], ...] = (
         CommandKind.REPEAT_REPLY,
         re.compile(
             r"^(?:пожалуйста )?(?:повтори(?:те)?(?: еще раз)?|еще раз(?: (?:повтори(?:те)?|скажи(?:те)?))?|"
-            r"скажи(?:те)? еще раз|(?:можно|можешь) повторить(?: еще раз)?|можно еще раз)(?: пожалуйста)?$"
+            r"скажи(?:те)? еще раз|(?:можно|можешь) повторить(?: еще раз)?|можно еще раз)"
+            r"(?: громче| что (?:ты )?сказал[аи]?| не понял[аи]?)?(?: пожалуйста)?$"
         ),
     ),
     (
@@ -761,7 +766,8 @@ _CONTROL_PATTERNS: tuple[tuple[CommandKind, re.Pattern[str]], ...] = (
             r"^(?:играть в шахматы|можно (?:мне )?поиграть в шахматы с тобой)$|"
             r"^давай (?:лучше )?с тобой в шахматы (?:играть|сыграем|поиграем)$|"
             r"^давай (?:лучше )?в шахматы (?:с тобой )?(?:играть|сыграем|поиграем)$|"
-            r"^(?:ну )?в шахматы будем играть давайте играть в шахматы$"
+            r"^(?:ну )?в шахматы будем играть давайте играть в шахматы$|"
+            r"^давай начнем партию$|^давай еще в шахматы$"
         ),
     ),
     (
@@ -853,7 +859,7 @@ _CONTROL_PATTERNS: tuple[tuple[CommandKind, re.Pattern[str]], ...] = (
             # «что стоит перед королем» asks a relation the board reader cannot answer.
             r"(?:кто|что) (?:стоит|находится) на\b|"
             rf"{NUMBERED_MOVE.pattern}|"
-            r"чей ход|кто ходит|кому ходить|моя очередь|есть ли шах|кто под шахом|шах сейчас|"
+            rf"{TURN.pattern}|есть ли шах|кто под шахом|шах сейчас|"
             rf"{LAST_MOVE.pattern}|{MULTIPLE_MOVES.pattern}|{MATE_STATUS.pattern}|"
             rf"{HISTORY_AGO.pattern}|повтори координат|"
             r"что (сделали|делали) (белые|черные)|назови еще раз (свой|последний) ход|"
@@ -876,6 +882,7 @@ _CONTROL_PATTERNS: tuple[tuple[CommandKind, re.Pattern[str]], ...] = (
 )
 
 _RULES_FRAME = re.compile(r"\bкак (?:с?делать|играть|ходит|пойти)\b|\bможно ли\b|\bможет ли\b|\bчто такое\b")
+_MOVE_QUESTION_FRAME = re.compile(r"\b(?:можно ли|может ли|могу ли|можем ли|что такое)\b")
 _INCOMPLETE_MOVE = re.compile(r"^(мой ход|я хожу|я буду ходить|сделать ход|сделай ход|хочу сделать ход)$")
 _MOVE_SEQUENCE = re.compile(r"\b(?:потом|затем|после этого)\b")
 # Words that retract what was just said. They are read off the raw utterance
@@ -1147,7 +1154,11 @@ _REVIEW_PATTERNS: tuple[tuple[ReviewQuestion, re.Pattern[str]], ...] = (
     (ReviewQuestion.PGN, re.compile(r"\bpgn\b|\bпгн\b|покажи нотацию|партию в нотации")),
     (
         ReviewQuestion.MOVES,
-        re.compile(r"продиктуй (всю )?(партию|игру)|продиктуй ходы|прочитай (партию|ходы)|назови все ходы"),
+        re.compile(
+            r"продиктуй (всю )?(партию|игру)|продиктуй ходы|прочитай (партию|ходы)|назови все ходы|"
+            r"^(?:алиса |юра )?(?:продиктовать (?:всю )?(?:партию|игру)|продиктовать ходы|"
+            r"(?:повтори|скажи) все ходы|скажи (?:ходы (?:всей )?(?:игры|партии)|всю (?:игру|партию)))$"
+        ),
     ),
     (
         ReviewQuestion.SUMMARY,
@@ -1530,6 +1541,9 @@ def _route_once(
         if answered is not None:
             return answered
 
+    if _MOVE_QUESTION_FRAME.search(normalized.text):
+        return RoutedCommand(CommandKind.UNKNOWN, normalized)
+
     if board is None:
         return RoutedCommand(CommandKind.UNKNOWN, normalized)
 
@@ -1728,12 +1742,12 @@ def _answer_clarification(normalized: Normalized, pending: PendingClarification)
 
 
 def _answer_promotion(normalized: Normalized, pending: PendingClarification) -> str | None:
-    """The candidate a bare piece name picks when only the promotion is still open."""
+    """The candidate an explicit promotion piece answer picks when only the promotion is open."""
     if promotion_choice(pending.candidates) is None:
         return None
-    if len(normalized.signature) != 1 or normalized.signature[0].kind is not TokenKind.PIECE:
+    letter = parse_promotion_answer(normalized.text)
+    if letter is None:
         return None
-    letter = normalized.signature[0].value.lower()
     for candidate in pending.candidates:
         if candidate[4] == letter:
             return candidate
@@ -1751,9 +1765,69 @@ def _complete_pending_move(
     prior = normalize(pending.heard)
     prior_move = recognize(prior.signature)
     current_move = recognize(normalized.signature)
-    if prior_move.piece is not None and current_move.piece is not None and prior_move.piece != current_move.piece:
+    starts_with_capture = bool(normalized.signature and normalized.signature[0].kind is TokenKind.CAPTURE)
+    prior_has_capture = any(token.kind is TokenKind.CAPTURE for token in prior.signature)
+    prior_has_ep = any(token.kind is TokenKind.EN_PASSANT for token in prior.signature)
+    constrained_continuation = bool(starts_with_capture or prior_has_capture or prior_has_ep)
+    if (
+        not constrained_continuation
+        and prior_move.piece is not None
+        and current_move.piece is not None
+        and prior_move.piece != current_move.piece
+    ):
         return None
+    prior_ends_with_capture = bool(prior.signature and prior.signature[-1].kind is TokenKind.CAPTURE)
+    current_has_capture = any(token.kind is TokenKind.CAPTURE for token in normalized.signature)
     combined = normalize(f"{prior.text} {normalized.text}")
+    if constrained_continuation:
+        # Evaluate an independently complete, non-capture-leading restatement
+        # before concatenation so «слон c4 берет» -> «слон берет пешку f7» does
+        # not glue «берет слон» into a contradictory victim. When `prior` ended
+        # with a capture verb, a bare «слона f7» fragment names a victim rather
+        # than the attacker, so standalone restatement requires an explicit
+        # capture verb or full source+destination coordinates.
+        complete_restatement = (
+            not starts_with_capture
+            and not contains_multiple_moves(normalized)
+            and current_move.destination is not None
+            and (
+                (current_move.source is not None)
+                or (current_move.piece is not None and (not prior_ends_with_capture or current_has_capture))
+            )
+        )
+        if complete_restatement:
+            restate = resolve(normalized, board)
+            if restate.status is ResolutionStatus.RESOLVED and restate.move is not None:
+                move = chess.Move.from_uci(restate.move)
+                if _matches_prior_constraints(board, move, prior_move, prior_has_capture, prior_has_ep):
+                    return _from_resolution(normalized, restate, board, confidence_threshold)
+        if contains_multiple_moves(combined):
+            return RoutedCommand(CommandKind.CLARIFY, normalized, clarification=pending)
+        resolution = resolve(combined, board)
+        # Re-enforce every prior semantic constraint on combined resolution too,
+        # so focused fallback can never drop an earlier file/rank/victim claim.
+        if resolution.status is ResolutionStatus.RESOLVED and resolution.move is not None:
+            move = chess.Move.from_uci(resolution.move)
+            if not _matches_prior_constraints(board, move, prior_move, prior_has_capture, prior_has_ep):
+                return RoutedCommand(CommandKind.CLARIFY, normalized, clarification=pending)
+        elif resolution.status is ResolutionStatus.AMBIGUOUS and resolution.candidates:
+            valid = tuple(
+                uci
+                for uci in resolution.candidates
+                if _matches_prior_constraints(
+                    board, chess.Move.from_uci(uci), prior_move, prior_has_capture, prior_has_ep
+                )
+            )
+            if not valid:
+                return RoutedCommand(CommandKind.CLARIFY, normalized, clarification=pending)
+            resolution = replace(resolution, candidates=valid)
+        # Never fall through on a split-turn capture or en passant («слон c4» ->
+        # «берет пешку f7», «пешка e5 на проходе» -> «e6»): ordinary resolution
+        # could read the fragment as an unrelated quiet or pawn move.
+        routed = _from_resolution(combined, resolution, board, confidence_threshold)
+        if routed.kind is CommandKind.UNKNOWN:
+            return RoutedCommand(CommandKind.CLARIFY, normalized, clarification=pending)
+        return replace(routed, normalized=normalized)
     if contains_multiple_moves(combined):
         return None
     resolution = resolve(combined, board)
@@ -1774,6 +1848,65 @@ def _complete_pending_move(
             ),
         )
     return None
+
+
+def _matches_prior_constraints(
+    board: chess.Board,
+    move: chess.Move,
+    prior_move: RecognizedMove,
+    prior_has_capture: bool,
+    prior_has_ep: bool,
+) -> bool:
+    """Verify a restated move satisfies every constraint already spoken in `prior`."""
+    mover = board.piece_at(move.from_square)
+    mover_letter = mover.symbol().upper() if mover is not None else None
+    source_name = chess.square_name(move.from_square)
+    destination_name = chess.square_name(move.to_square)
+    if prior_move.piece is not None and mover_letter != prior_move.piece:
+        return False
+    if prior_move.source is not None and source_name != prior_move.source:
+        return False
+    if prior_move.source is None and prior_move.destination is not None:
+        # `recognize()` places a lone square into `destination`; when that square
+        # holds the player's own named piece (e.g. «пешка e5 на проходе»), it pins
+        # the source square, otherwise it pins the destination square.
+        prior_sq = chess.parse_square(prior_move.destination)
+        prior_occupant = board.piece_at(prior_sq)
+        if (
+            prior_occupant is not None
+            and prior_occupant.color == board.turn
+            and (prior_move.piece is None or prior_occupant.symbol().upper() == prior_move.piece)
+        ):
+            if source_name != prior_move.destination:
+                return False
+        elif destination_name != prior_move.destination:
+            return False
+    if prior_move.source_file is not None and source_name[0] != prior_move.source_file:
+        return False
+    if prior_move.source_rank is not None and source_name[1] != prior_move.source_rank:
+        return False
+    if prior_has_capture and not board.is_capture(move):
+        return False
+    if prior_move.captured_piece is not None:
+        spec = prior_move.captured_piece
+        if len(spec) == 2:
+            enemy_color = "b" if board.turn == chess.WHITE else "w"
+            if spec[0] != enemy_color:
+                return False
+        if board.is_en_passant(move):
+            victim_letter: str | None = "P"
+        else:
+            victim = board.piece_at(move.to_square)
+            victim_letter = victim.symbol().upper() if victim is not None else None
+        if victim_letter != spec[-1]:
+            return False
+    if prior_has_ep and not board.is_en_passant(move):
+        return False
+    if prior_move.promotion is not None:
+        actual_promo = chess.piece_symbol(move.promotion) if move.promotion is not None else None
+        if actual_promo != prior_move.promotion:
+            return False
+    return True
 
 
 def _after_retraction(utterance: str) -> tuple[str, str] | None:
