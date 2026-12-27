@@ -24,3 +24,4 @@ var/
 .codex/
 .idea/
 .grok/
+.agents/
