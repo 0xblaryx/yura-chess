@@ -364,8 +364,36 @@ SITE_CSS = (
     ul { margin: 0; padding-left: 22px; }
     li + li { margin-top: 8px; }
     .section-intro { margin: -6px 0 20px; color: var(--muted); }
-    .command-list { columns: 2; column-gap: 48px; }
-    .command-list li { break-inside: avoid; }
+    .command-list {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 24px 28px;
+    }
+    .command-group h3 {
+      margin: 0 0 12px;
+      color: var(--muted);
+      font-size: 13px;
+      font-weight: 800;
+      letter-spacing: .08em;
+      text-transform: uppercase;
+    }
+    .command-group ul { list-style: none; padding: 0; }
+    .command-group li {
+      padding: 7px 0;
+      border-top: 1px solid var(--line);
+      margin-top: 0;
+    }
+    .landing-story {
+      margin: 12px 0 36px;
+      padding: 4px 0 4px 24px;
+      border: 0;
+      border-left: 2px solid var(--gold);
+      border-radius: 0;
+      background: transparent;
+    }
+    .landing-story h2 { margin-bottom: 12px; font-size: clamp(22px, 3vw, 28px); }
+    .landing-story p { max-width: 64ch; margin: 0 0 14px; color: var(--muted); }
+    .landing-story p:last-child { margin-bottom: 0; }
     code { color: var(--gold); font: inherit; font-weight: 400; }
     a { color: var(--gold); }
     a.piece {
@@ -651,7 +679,8 @@ SITE_CSS = (
       .faq { grid-template-columns: 1fr; }
       .voice-demo { grid-template-columns: 1fr; gap: 12px; text-align: left; }
       .voice-signal { justify-content: center; height: 28px; }
-      .command-list { columns: 1; }
+      .command-list { grid-template-columns: 1fr; gap: 20px; }
+      .landing-story { padding-left: 16px; margin-bottom: 24px; }
       footer { grid-template-columns: 1fr; gap: 24px; padding-inline: 2px; }
       .footer-nav { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 18px; }
       main > section:last-of-type { margin-bottom: 42px; }
@@ -1082,12 +1111,13 @@ LANDING_FAQ: tuple[tuple[str, str], ...] = (
     (
         "Есть ли режим тренера и разбор партии?",
         "Да. Тренер оценивает позицию, предлагает варианты и подсказывает — сначала намёком, "
-        "затем конкретным ходом. После партии навык находит перелом, главную ошибку и показывает запись в PGN.",
+        "затем конкретным ходом. После партии навык находит перелом, главную ошибку, "
+        "показывает запись в PGN или диктует ходы вслух.",
     ),
     (
         "Как узнать все команды?",
-        "Скажите «что ты умеешь?» для короткого меню или «все команды» для полного списка. "
-        "Полный список есть и на странице «Все команды».",
+        "Скажите «что ты умеешь?» для короткого меню или «все команды» для полного перечня. "
+        "Все фразы собраны и на странице «Команды».",
     ),
 )
 
@@ -1140,8 +1170,8 @@ LANDING_BODY = f"""    <header>
       <div class="piece" aria-hidden="true">♞</div>
       <h1>Шахматы с Юрой</h1>
       <p class="lead">
-        Играйте в шахматы голосом с Алисой против сильного движка Stockfish. Называйте ходы обычными
-        словами, получайте понятные объяснения и продолжайте сохранённую партию позже. Экран не нужен.
+        Голосовые шахматы с Алисой против Stockfish: уровни от 0 до 20, тренер и задачи.
+        Называйте ходы обычными словами — экран не нужен, а партия сохраняется между сессиями.
       </p>
 {_launch_cta(LANDING_PATH, "Скажите Алисе")}
     </header>
@@ -1163,28 +1193,29 @@ LANDING_BODY = f"""    <header>
       </div>
       <div class="grid">
         <div class="feature">
-          <strong>Говорите естественно</strong>
+          <strong>Ходы своими словами</strong>
           <code>«Пешка е два е четыре»</code>, <code>«конь эф три»</code>,
-          <code>«короткая рокировка»</code> — навык понимает разные формы шахматной речи.
+          <code>«короткая рокировка»</code> — работают короткие и полные формулировки.
+          При сомнениях Алиса переспросит, а не сходит наугад.
         </div>
         <div class="feature">
-          <strong>Играйте на своём уровне</strong>
-          Выбирайте цвет и силу Stockfish от спокойной партии до серьёзной тренировки. Хотите учиться,
-          а не только играть — включите <a href="{COACH_PATH}">тренера с оценкой позиции и подсказками</a>.
+          <strong>Уровни от 0 до 20 и тренер</strong>
+          Выбирайте цвет и сложность Stockfish: от 0 для первых партий до 20 на полную силу.
+          В любой момент можно включить <a href="{COACH_PATH}">тренера с оценкой позиции и подсказками</a>.
         </div>
         <div class="feature">
           <strong>Продолжайте позже</strong>
           Незаконченная партия сохраняется. При следующем запуске Алиса напомнит последние два хода.
         </div>
         <div class="feature">
-          <strong>Получайте объяснения</strong>
-          Если ход невозможен, Алиса объяснит причину и не изменит позицию.
+          <strong>Почему ход невозможен</strong>
+          Если ход нарушает правила, позиция не меняется — Алиса назовёт причину:
+          занятое поле, перекрытую линию или шах королю.
         </div>
         <div class="feature">
-          <strong>Спрашивайте о доске</strong>
-          Узнавайте, что находится на клетке, где стоят фигуры, чей ход и что произошло несколько ходов назад.
-          Хотите попробовать играть, не слушая всю позицию, — начните с
-          <a href="{BLINDFOLD_PATH}">упражнения для игры вслепую</a>.
+          <strong>Позиция и история на слух</strong>
+          Спрашивайте про любую клетку, где стоят фигуры, чей ход и что было несколько ходов назад.
+          Для тренировки памяти есть <a href="{BLINDFOLD_PATH}">упражнение для игры вслепую</a>.
         </div>
         <div class="feature">
           <strong>Играйте без экрана</strong>
@@ -1194,7 +1225,7 @@ LANDING_BODY = f"""    <header>
       </div>
     </section>
 
-    <section id="story" class="article" aria-labelledby="story-title">
+    <section id="story" class="landing-story" aria-labelledby="story-title">
       <h2 id="story-title">Почему «Шахматы с Юрой»</h2>
       <p>
         Юра — мой дедушка, Юрий Акакьевич Ичкитидзе. Он играл в шахматы с 1956 года, участвовал в турнирах
@@ -1206,38 +1237,51 @@ LANDING_BODY = f"""    <header>
     <section>
       <h2>Что можно сказать</h2>
       <p class="section-intro">
-        Это только примеры. Скажите <code>«что ты умеешь?»</code> или <code>«все команды»</code>,
-        чтобы услышать полный список,
-        либо откройте <a href="{COMMANDS_PATH}">полный список голосовых команд</a>.
+        Скажите <code>«что ты умеешь?»</code> для короткого меню или <code>«все команды»</code>
+        для полного перечня — все фразы собраны и в <a href="{COMMANDS_PATH}">списке голосовых команд</a>.
       </p>
-      <ul class="command-list">
-        <li><code>«Пешка е два е четыре»</code></li>
-        <li><code>«Какая позиция?»</code></li>
-        <li><code>«Что на эф три?»</code></li>
-        <li><code>«Где белые слоны?»</code></li>
-        <li><code>«Могу ли я сделать рокировку?»</code></li>
-        <li><code>«Какой дебют?»</code></li>
-        <li><code>«Включи режим тренера»</code></li>
-        <li><code>«Оцени позицию»</code></li>
-        <li><code>«Что будет, если я сыграю коня эф три?»</code></li>
-        <li><code>«Подскажи»</code></li>
-        <li><code>«Разбери партию»</code></li>
-        <li><code>«Покажи PGN»</code></li>
-        <li><code>«Сыграть эту позицию заново»</code></li>
-        <li><code>«Решить задачу»</code></li>
-        <li><code>«Задача дня»</code></li>
-        <li><code>«Задача на мат в два хода»</code></li>
-        <li><code>«Моя серия»</code></li>
-        <li><code>«Моя статистика»</code></li>
-        <li><code>«Повтори медленно»</code></li>
-      </ul>
+      <div class="command-list">
+        <div class="command-group">
+          <h3>Ходы и доска</h3>
+          <ul>
+            <li><code>«Пешка е два е четыре»</code></li>
+            <li><code>«Какая позиция?»</code></li>
+            <li><code>«Что на эф три?»</code></li>
+            <li><code>«Где белые слоны?»</code></li>
+            <li><code>«Могу ли я сделать рокировку?»</code></li>
+            <li><code>«Какой дебют?»</code></li>
+          </ul>
+        </div>
+        <div class="command-group">
+          <h3>Тренер и разбор</h3>
+          <ul>
+            <li><code>«Включи режим тренера»</code></li>
+            <li><code>«Оцени позицию»</code></li>
+            <li><code>«Что будет, если я сыграю коня эф три?»</code></li>
+            <li><code>«Подскажи»</code></li>
+            <li><code>«Разбери партию»</code></li>
+            <li><code>«Покажи PGN»</code></li>
+            <li><code>«Сыграть эту позицию заново»</code></li>
+          </ul>
+        </div>
+        <div class="command-group">
+          <h3>Задачи и речь</h3>
+          <ul>
+            <li><code>«Решить задачу»</code></li>
+            <li><code>«Задача дня»</code></li>
+            <li><code>«Задача на мат в два хода»</code></li>
+            <li><code>«Моя серия»</code></li>
+            <li><code>«Моя статистика»</code></li>
+            <li><code>«Повтори медленно»</code></li>
+          </ul>
+        </div>
+      </div>
     </section>
 
     <section>
       <h2>Как играть в голосовые шахматы с Алисой</h2>
       <p class="section-intro">
-        Короткие ответы на частые вопросы. Пошаговая инструкция —
-        на странице <a href="{HOW_TO_PLAY_PATH}">«Как играть»</a>.
+        Частые вопросы. Пошаговая инструкция — на странице <a href="{HOW_TO_PLAY_PATH}">«Как играть»</a>.
       </p>
       <dl class="faq">
 {LANDING_FAQ_HTML}
@@ -1274,12 +1318,14 @@ LANDING_BODY = f"""    <header>
     <section>
       <h2>Конфиденциальность</h2>
       <p>
-        Навык хранит состояние партий и технические данные, необходимые для продолжения игры и защиты от повторных
-        запросов. Мы не храним исходный идентификатор Алисы и не можем восстановить его из сохранённых данных.
-        Обезличенные счётчики использования сохраняются без срока для статистики, а текст распознанных команд —
-        до 30 дней для улучшения качества распознавания.
+        Навык сохраняет только состояние партий и технические данные, чтобы продолжать игру и не повторять
+        уже принятый ход. Исходный идентификатор Алисы не хранится и не восстанавливается. Обезличенные счётчики
+        статистики хранятся бессрочно, а текст распознанных команд — до 30 дней для улучшения распознавания.
       </p>
-      <p>Навык не использует покупки, рекламу или привязку сторонних аккаунтов. Исходный код проекта доступен на <a href="https://github.com/0xblaryx/yura-chess">GitHub</a>.</p>
+      <p>
+        В навыке нет покупок, рекламы и привязки сторонних аккаунтов.
+        Исходный код открыт на <a href="https://github.com/0xblaryx/yura-chess">GitHub</a>.
+      </p>
       <p><a href="{ANALYTICS_PREFERENCE_PATH}">Настроить статистику посещений сайта</a></p>
     </section>
 """
