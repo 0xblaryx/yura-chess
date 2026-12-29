@@ -183,7 +183,7 @@ def test_public_landing_page_describes_the_skill_for_everyone(
     assert "Stockfish" in response.text
     assert "Называйте ходы обычными" in response.text
     assert "Включи режим тренера" in response.text
-    assert "Настоящие шахматы в Алисе" in response.text
+    assert "Настоящие шахматы в&nbsp;Алисе" in response.text
     assert "Продолжайте позже" in response.text
     assert "Играйте без экрана" in response.text
     assert "Как играть в шахматы с Алисой?" in response.text
@@ -235,7 +235,7 @@ def test_public_landing_page_describes_the_skill_for_everyone(
     assert "window.scrollTo({ top: scrollPosition })" in response.text
     assert 'window.addEventListener("popstate"' in response.text
     assert "prefers-reduced-motion: reduce" in response.text
-    assert "Как играть в голосовые шахматы с Алисой" in response.text
+    assert "Как играть в&nbsp;голосовые шахматы с&nbsp;Алисой" in response.text
     structured_data = response.text.split('<script type="application/ld+json">', 1)[1].split("</script>", 1)[0]
     graph = json.loads(structured_data)["@graph"]
     assert {item["@type"] for item in graph} == {"WebSite", "SoftwareApplication", "FAQPage"}
@@ -375,13 +375,15 @@ def test_commands_h1_matches_structured_data_and_keeps_the_full_list(offline_set
         response = client.get(COMMANDS_PATH)
 
     assert _COMMANDS_TITLE == "Голосовые команды для шахмат с Алисой"
-    assert f"<h1>{_COMMANDS_TITLE}</h1>" in response.text
+    assert f"<h1>{_COMMANDS_TITLE}</h1>" in response.text.replace("&nbsp;", " ")
     # The detailed command catalogue and the "no need to memorise exact wording" promise must survive.
     assert "навык понимает разные формулировки" in response.text
     assert "«включи режим тренера»" in response.text
     assert "«говори кратко»" in response.text
     # Snapshot guard: dropping a whole section would otherwise leave this test green.
-    assert re.findall(r"<h2>(.*?)</h2>", response.text) == list(_COMMANDS_CATALOGUE_SECTIONS)
+    assert [heading.replace("&nbsp;", " ") for heading in re.findall(r"<h2>(.*?)</h2>", response.text)] == list(
+        _COMMANDS_CATALOGUE_SECTIONS
+    )
     assert len(re.findall(r"<li>.*?</li>", response.text, re.S)) == _COMMANDS_CATALOGUE_ITEM_COUNT
     structured_data = response.text.split('<script type="application/ld+json">', 1)[1].split("</script>", 1)[0]
     graph = json.loads(structured_data)["@graph"]
@@ -577,9 +579,9 @@ def test_indexnow_key_is_served_so_submissions_are_accepted(offline_settings: Se
     [
         (HOW_TO_PLAY_PATH, "Как играть в шахматы с Алисой голосом", "Уровень Stockfish — от нуля"),
         (COMMANDS_PATH, "Голосовые команды для шахмат с Алисой", "«повтори координаты по буквам»"),
-        (COACH_PATH, "Шахматный тренер голосом", "Подсказки: от намёка к ходу"),
+        (COACH_PATH, "Шахматный тренер голосом", "Подсказки: от&nbsp;намёка к&nbsp;ходу"),
         (PUZZLES_PATH, "Шахматные задачи голосом", "Мат по последней горизонтали"),
-        (ACCESSIBILITY_PATH, "Шахматы для незрячих голосом", "Тренер и задачи тоже без экрана"),
+        (ACCESSIBILITY_PATH, "Шахматы для незрячих голосом", "Тренер и задачи тоже без&nbsp;экрана"),
         (BLINDFOLD_PATH, "Шахматы вслепую с Алисой", "Как наращивать сложность"),
     ],
 )

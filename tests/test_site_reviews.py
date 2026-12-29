@@ -41,7 +41,7 @@ def test_website_review_is_saved_and_read_by_the_operator(
     assert confirmation.status_code == 200
     assert confirmation.headers["cache-control"] == "no-store"
     assert confirmation.headers["x-robots-tag"] == "noindex, nofollow"
-    assert "Спасибо за отзыв!" in confirmation.text
+    assert "Спасибо за&nbsp;отзыв!" in confirmation.text
     assert message not in confirmation.text
     assert message not in client.get("/reviews").text
     assert client.get(response.headers["location"]).status_code == 200

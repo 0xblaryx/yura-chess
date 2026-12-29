@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from html import escape
 from pathlib import Path
 from typing import Any
@@ -153,6 +154,7 @@ SITE_CSS = (
        the next section has to peek above the fold, or nothing invites a scroll. */
     header { padding: clamp(28px, 5vh, 52px) 0 clamp(28px, 5vh, 52px); text-align: center; }
     .piece { color: var(--gold); font-size: clamp(72px, 12vw, 126px); line-height: 1; }
+    h1, h2, h3 { text-wrap: balance; }
     h1 { margin: 18px 0 12px; font-size: clamp(38px, 7vw, 72px); line-height: 1.05; }
     h2 { margin: 0 0 18px; font-size: clamp(26px, 4vw, 38px); }
     h3 { margin: 26px 0 10px; font-size: clamp(20px, 2.6vw, 24px); color: var(--gold); }
@@ -251,6 +253,20 @@ SITE_CSS = (
     .daily summary:hover { color: var(--text); }
     .daily summary:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
     .daily details p { margin: 0 0 1rem; color: var(--muted); }
+    @supports (interpolate-size: allow-keywords) and selector(details::details-content) {
+      .daily details { interpolate-size: allow-keywords; }
+      .daily details::details-content {
+        block-size: 0;
+        opacity: 0;
+        overflow: clip;
+        transition: block-size 240ms ease-out, opacity 180ms ease,
+                    content-visibility 240ms allow-discrete;
+      }
+      .daily details[open]::details-content { block-size: auto; opacity: 1; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .daily details::details-content { transition: none; }
+    }
     .puzzle-commands { margin: 0; }
     .puzzle-commands > div { position: relative; padding-inline-start: 2.25rem; }
     .puzzle-commands > div + div { margin-block-start: .85rem; }
@@ -393,7 +409,6 @@ SITE_CSS = (
     .landing-story h2 { margin-bottom: 12px; font-size: clamp(22px, 3vw, 28px); }
     .landing-story p { max-width: 64ch; margin: 0 0 14px; color: var(--muted); }
     .landing-story p:last-child { margin-bottom: 0; }
-    .landing-privacy p { max-width: 48rem; }
     code { color: var(--gold); font: inherit; font-weight: 400; }
     a { color: var(--gold); }
     a.piece {
@@ -1002,8 +1017,24 @@ def _page_schema(name: str, path: str) -> Schema:
     }
 
 
+_HEADING_TAG = re.compile(r"(<h[1-3]\b[^>]*>)(.*?)(</h[1-3]>)", re.S)
+_HEADING_PREPOSITION = re.compile(
+    r"(?<![А-ЯЁа-яёA-Za-z0-9_])(в|во|с|со|о|об|к|ко|у|на|от|до|за|из|по|без|для|при|под|над|про) +",
+    re.IGNORECASE,
+)
+
+
+def _bind_heading_prepositions(body: str) -> str:
+    """Bind Russian prepositions in visible headings to the next word with `&nbsp;`."""
+    return _HEADING_TAG.sub(
+        lambda match: f"{match.group(1)}{_HEADING_PREPOSITION.sub(r'\1&nbsp;', match.group(2))}{match.group(3)}",
+        body,
+    )
+
+
 def _document(*, title: str, description: str, path: str, structured_data: list[Schema], body: str) -> str:
     canonical = _absolute(path) if path != LANDING_PATH else PUBLIC_SITE_URL
+    body = _bind_heading_prepositions(body)
     # Serialised rather than hand-written: a stray newline inside a JSON string
     # silently invalidates the whole graph for a crawler.
     graph = json.dumps(
@@ -1171,7 +1202,7 @@ LANDING_BODY = f"""    <header>
       <div class="piece" aria-hidden="true">♞</div>
       <h1>Шахматы с Юрой</h1>
       <p class="lead">
-        Голосовые шахматы с Алисой против Stockfish: уровни от 0 до 20, тренер и задачи.
+        Голосовые шахматы с Алисой против Stockfish: игра на любом уровне, тренер и задачи.
         Называйте ходы обычными словами — экран не нужен, а партия сохраняется между сессиями.
       </p>
 {_launch_cta(LANDING_PATH, "Скажите Алисе")}
@@ -1200,7 +1231,7 @@ LANDING_BODY = f"""    <header>
           При сомнениях Алиса переспросит, а не сходит наугад.
         </div>
         <div class="feature">
-          <strong>Уровни от 0 до 20 и тренер</strong>
+          <strong>Выбор сложности и тренер</strong>
           Выбирайте цвет и сложность Stockfish: от 0 для первых партий до 20 на полную силу.
           В любой момент можно включить <a href="{COACH_PATH}">тренера с оценкой позиции и подсказками</a>.
         </div>
@@ -1316,12 +1347,13 @@ LANDING_BODY = f"""    <header>
 
     {{{{ statistics_summary }}}}
 
-    <section class="landing-privacy">
+    <section>
       <h2>Конфиденциальность</h2>
       <p>
         Навык сохраняет только состояние партий и технические данные, чтобы продолжать игру и не повторять
-        уже принятый ход. Исходный идентификатор Алисы не хранится и не восстанавливается. Обезличенные счётчики
-        статистики хранятся бессрочно, а текст распознанных команд — до 30 дней для улучшения распознавания.
+        уже принятый ход. Мы не храним исходный идентификатор Алисы и не можем восстановить его из сохранённых
+        данных. Обезличенные счётчики статистики хранятся бессрочно, а текст распознанных команд — до 30 дней
+        для улучшения распознавания.
       </p>
       <p>
         В навыке нет покупок, рекламы и привязки сторонних аккаунтов.
@@ -1783,7 +1815,7 @@ _REVIEWS_TITLE = "Оставить отзыв о «Шахматах с Юрой�
 
 _REVIEWS_PAGE_BODY = f"""    <header>
       <a class="piece home" href="{LANDING_PATH}" aria-label="На главную «Шахматы с Юрой»">♞</a>
-      <h1>Оставить отзыв о<br>«Шахматах с Юрой»</h1>
+      <h1>Оставить отзыв о «Шахматах с Юрой»</h1>
       <p class="lead">
         Ваш отзыв в Яндекс Диалогах поможет другим игрокам найти навык.
       </p>

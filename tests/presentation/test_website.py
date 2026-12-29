@@ -165,7 +165,7 @@ def test_story_page_links_family_archive_and_full_radio_recording() -> None:
     assert "Прозвучавшая в данной программе позиция гостя" not in html
     assert "<strong>Радио РАНСиС:</strong>" not in html
     assert "молодёжью. Об этом следующий вопрос." in html
-    assert "<h2>Шахматы с 1956 года</h2>" in html
+    assert "<h2>Шахматы с&nbsp;1956 года</h2>" in html
     assert "<h2>Ставрополь, октябрь 1981 года</h2>" in html
     assert 'class="story-kicker"' not in html
     assert "Расшифровка готовится" not in html
@@ -184,7 +184,7 @@ def test_puzzle_page_counts_distinct_puzzles_and_teaches_the_daily_commands() ->
     html = website.PUZZLES_PAGE_HTML
     total = len(website.catalogue()) + len(website.daily_catalogue())
     assert f"{total:,}".replace(",", " ") + " разных задач" in html
-    assert html.index("Задача дня") < html.index("Как сохранить серию") < html.index("Задачи для тренировки")
+    assert html.index("Задача дня") < html.index("Как сохранить серию") < html.index("Задачи для&nbsp;тренировки")
     for phrase in ("Моя серия", "Моя статистика", "Повтори задачу", "Подскажи", "Покажи решение"):
         assert f"«{phrase}»" in html
 
@@ -200,3 +200,18 @@ def test_personal_stats_and_daily_streak_have_one_example_each() -> None:
         assert "Впереди вас 3 игрока" in html
         assert "ходы, решённые задачи и серия" in html
         assert "победы, поражения, ничьи" in html
+
+
+def test_visible_headings_bind_russian_prepositions_without_altering_metadata() -> None:
+    assert "<h1>Как играть в&nbsp;шахматы с&nbsp;Алисой голосом</h1>" in website.HOW_TO_PLAY_PAGE_HTML
+    assert "<h2>За&nbsp;доской снова и снова</h2>" in website.STORY_PAGE_HTML
+    assert "<h1>Оставить отзыв о&nbsp;«Шахматах с&nbsp;Юрой»</h1>" in website.REVIEWS_PAGE_HTML
+    for html in (website.LANDING_PAGE_HTML, website.HOW_TO_PLAY_PAGE_HTML, website.COMMANDS_PAGE_HTML):
+        head = html.split("</head>", 1)[0]
+        assert "&nbsp;" not in head
+
+
+def test_daily_details_have_progressive_disclosure_transition_and_reduced_motion_guard() -> None:
+    assert ".daily details { interpolate-size: allow-keywords; }" in website.PUZZLES_PAGE_HTML
+    assert ".daily details::details-content {" in website.PUZZLES_PAGE_HTML
+    assert ".daily details::details-content { transition: none; }" in website.PUZZLES_PAGE_HTML
