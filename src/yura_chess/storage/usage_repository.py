@@ -411,29 +411,62 @@ class UsageRepository:
         self, source: DashboardSource, bucket: str, since: datetime | None, before: datetime | None
     ) -> dict[date, int]:
         source_filter = "" if source == "all" else " AND u.traffic_source = :source"
-        upper_bound = " AND player_move_at < :before" if before is not None else ""
-        active_owners = (
-            f" AND r.owner_key IN (SELECT owner_key FROM usage_requests WHERE player_move_at >= :since{upper_bound})"
-            if since is not None
-            else ""
-        )
-        live_filter = " AND played_at >= :since" if since is not None else ""
         request_bound = " AND r.player_move_at < :before" if before is not None else ""
         report_date = bucket.format(moment=_in_moscow("played_at"))
-        statement = text(f"""
-            WITH playing_sessions AS (
-                SELECT r.owner_key, r.session_key, MIN(r.player_move_at) AS played_at
-                FROM usage_requests r JOIN usage_users u ON u.owner_key = r.owner_key
-                WHERE r.player_move_at IS NOT NULL{request_bound}{source_filter}{active_owners}
-                GROUP BY r.owner_key, r.session_key
-            ), ranked_sessions AS (
-                SELECT owner_key, played_at,
-                       ROW_NUMBER() OVER (PARTITION BY owner_key ORDER BY played_at, session_key) AS position
-                FROM playing_sessions
-            )
-            SELECT {report_date} AS event_day, COUNT(DISTINCT owner_key) AS returned
-            FROM ranked_sessions WHERE position > 1{live_filter} GROUP BY event_day
-        """)
+        if since is not None:
+            # Scan only the bounded window and check prior moves/sessions via
+            # the covering `(owner_key, player_move_at, session_key)` index so
+            # live dashboard refreshes stay bounded with zero dependent subqueries.
+            statement = text(f"""
+                WITH window_sessions AS (
+                    SELECT r.owner_key, r.session_key, MIN(r.player_move_at) AS played_at
+                    FROM usage_requests r FORCE INDEX (ix_usage_requests_player_move_at)
+                    JOIN usage_users u ON u.owner_key = r.owner_key
+                    WHERE r.player_move_at >= :since{request_bound}{source_filter}
+                    GROUP BY r.owner_key, r.session_key
+                ), prior_sessions AS (
+                    SELECT DISTINCT prior.owner_key, prior.session_key
+                    FROM (SELECT DISTINCT owner_key FROM window_sessions) w
+                    JOIN usage_requests prior FORCE INDEX (ix_usage_requests_owner_player_move)
+                      ON prior.owner_key = w.owner_key
+                     AND prior.player_move_at IS NOT NULL
+                     AND prior.player_move_at < :since
+                ), prior_owners AS (
+                    SELECT DISTINCT owner_key FROM prior_sessions
+                ), true_window_sessions AS (
+                    SELECT ws.owner_key, ws.session_key, ws.played_at,
+                           CASE WHEN po.owner_key IS NOT NULL THEN 1 ELSE 0 END AS has_prior
+                    FROM window_sessions ws
+                    LEFT JOIN prior_owners po ON po.owner_key = ws.owner_key
+                    LEFT JOIN prior_sessions ps
+                      ON ps.owner_key = ws.owner_key
+                     AND ps.session_key = ws.session_key
+                    WHERE ps.session_key IS NULL
+                ), ranked_window AS (
+                    SELECT owner_key, played_at, has_prior,
+                           ROW_NUMBER() OVER (PARTITION BY owner_key ORDER BY played_at, session_key) AS position
+                    FROM true_window_sessions
+                )
+                SELECT {report_date} AS event_day, COUNT(DISTINCT owner_key) AS returned
+                FROM ranked_window
+                WHERE has_prior = 1 OR position > 1
+                GROUP BY event_day
+            """)
+        else:
+            statement = text(f"""
+                WITH playing_sessions AS (
+                    SELECT r.owner_key, r.session_key, MIN(r.player_move_at) AS played_at
+                    FROM usage_requests r JOIN usage_users u ON u.owner_key = r.owner_key
+                    WHERE r.player_move_at IS NOT NULL{request_bound}{source_filter}
+                    GROUP BY r.owner_key, r.session_key
+                ), ranked_sessions AS (
+                    SELECT owner_key, played_at,
+                           ROW_NUMBER() OVER (PARTITION BY owner_key ORDER BY played_at, session_key) AS position
+                    FROM playing_sessions
+                )
+                SELECT {report_date} AS event_day, COUNT(DISTINCT owner_key) AS returned
+                FROM ranked_sessions WHERE position > 1 GROUP BY event_day
+            """)
         parameters = {"source": source, "since": since, "before": before}
         return {
             row["event_day"]: int(row["returned"]) for row in self._session.execute(statement, parameters).mappings()

@@ -551,18 +551,30 @@ def test_bounded_bucket_queries_match_uncached_dashboard_across_month_boundaries
     owner_new = "2" * 64
     owner_empty_then_active = "3" * 64
 
+    def mark_move(delivery: str, message: str, when: datetime) -> None:
+        row = session.get(UsageRequestRow, request_key("skill", delivery, message))
+        assert row is not None
+        row.player_move_at = when
+
     # Prior month activity (November MSK) + session spanning midnight into December MSK.
     record_action(usage, owner_old, "s-nov", "1", datetime(2026, 11, 20, 10, 0))
+    mark_move("s-nov", "1", datetime(2026, 11, 20, 10, 0))
     usage.record_request(owner_old, "skill", "s-cross", "1", "real", datetime(2026, 11, 30, 20, 55))
+    mark_move("s-cross", "1", datetime(2026, 11, 30, 20, 55))
     record_action(usage, owner_old, "s-cross", "2", datetime(2026, 11, 30, 21, 5))  # 00:05 Dec 1 MSK
+    mark_move("s-cross", "2", datetime(2026, 11, 30, 21, 5))
     # Launch-only in Nov, first real action in Dec -> still a new_user in Dec!
     usage.record_request(owner_empty_then_active, "skill", "s-emp", "1", "real", datetime(2026, 11, 25, 10, 0))
     record_action(usage, owner_empty_then_active, "s-dec-act", "1", datetime(2026, 12, 5, 10, 0))
     # Brand-new user in Dec (closed day + today), plus a session and game spanning midnight Dec 25 -> Dec 26 MSK.
     record_action(usage, owner_new, "s-new-1", "1", datetime(2026, 12, 10, 10, 0))
+    mark_move("s-new-1", "1", datetime(2026, 12, 10, 10, 0))
     record_action(usage, owner_new, "s-span-day", "1", datetime(2026, 12, 25, 20, 55))
+    mark_move("s-span-day", "1", datetime(2026, 12, 25, 20, 55))
     record_action(usage, owner_new, "s-span-day", "2", datetime(2026, 12, 25, 21, 5))  # 00:05 Dec 26 MSK
+    mark_move("s-span-day", "2", datetime(2026, 12, 25, 21, 5))
     record_action(usage, owner_new, "s-new-2", "1", datetime(2026, 12, 26, 9, 0))
+    mark_move("s-new-2", "1", datetime(2026, 12, 26, 9, 0))
     game = GameRepository(session).create_game(owner_new, PlayerColor.WHITE)
     session.add(
         GameMoveRow(game_id=game.id, ply=0, uci="e2e4", actor="player", created_at=datetime(2026, 12, 25, 10, 0))
@@ -600,6 +612,7 @@ def test_bounded_bucket_queries_match_uncached_dashboard_across_month_boundaries
     assert dec_point.launches == 4  # s-dec-act, s-new-1, s-span-day, s-new-2 (not s-cross)
     assert dec_point.engaged_games == 1
     assert dec_point.player_moves == 2
+    assert dec_point.returning_users == 1  # owner_new only; owner_old's s-cross started in Nov
 
     # First day of a month (no closed days in the current month yet).
     first_of_month = datetime(2026, 12, 1, 10, 0)

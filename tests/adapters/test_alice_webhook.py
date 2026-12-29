@@ -1612,7 +1612,7 @@ async def test_returning_greeting_substitutes_practice_command_when_daily_alread
     ("hints", "expected_clause"),
     [
         (0, "Ходите или скажите «задача дня», чтобы продолжить серию."),
-        (1, "Ходите или скажите «задача дня» на мат в один ход."),
+        (1, "Ходите или скажите «задача дня»."),
     ],
 )
 async def test_abandoned_daily_uses_live_streak_not_stale_yesterday_streak(

@@ -1800,7 +1800,7 @@ class ConversationService:
     def _daily_command_clause(live_streak: int) -> str:
         if live_streak > 0:
             return "«задача дня», чтобы продолжить серию."
-        return "«задача дня» на мат в один ход."
+        return "«задача дня»."
 
     @staticmethod
     def _with_puzzle_option(resume_text: str, clause: str) -> str:
