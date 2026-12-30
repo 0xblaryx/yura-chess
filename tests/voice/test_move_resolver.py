@@ -2256,6 +2256,8 @@ def test_a_command_said_to_yura_by_name_is_still_the_command(utterance: str, kin
         ("мат в 2 хода", "mateIn2"),
         ("дай мат в один ход", "mateIn1"),
         ("давай мат в два хода", "mateIn2"),
+        ("шахматы шахматы задачи мат в 1 ход", "mateIn1"),
+        ("задача мат в два хода", "mateIn2"),
         ("задачу с вилкой", "fork"),
         ("задачу про связку", "pin"),
         ("задача сквозной удар", "skewer"),

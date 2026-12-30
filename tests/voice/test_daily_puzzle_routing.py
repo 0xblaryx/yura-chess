@@ -50,6 +50,11 @@ from yura_chess.application.command_router import CommandKind, PuzzleQuestion, c
         "давай тогда задача дня мат в 1 ход",
         "ну давай задачу дня",
         "давай лучше задачу дня",
+        "задачи дня",
+        "давай задачи дня",
+        "задачи на сегодня",
+        "сегодняшние задачи",
+        "ежедневные задачи",
     ],
 )
 def test_daily_requests_never_start_practice(phrase: str) -> None:
