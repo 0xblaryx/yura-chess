@@ -234,10 +234,14 @@ _RANK_NUMERALS: dict[str, int] = {
     "семь": 7,
     "восемь": 8,
 }
+# Guard numeric move indices against move-count/mate phrases («мат в 1 ход»,
+# «задача мат 1 ход») so rejected or mixed puzzle phrases never read move #1.
+_NUMERIC_MOVE_GUARD = r"(?<!\bв )(?<!\bна )(?<!\bза )(?<!\bмат )(?<!\bматы )(?<!\bмата )"
 # Public for the same reason as `RANK_LINE`: the router keys the board question
 # on the grammar the reader understands, so the two cannot drift apart.
 NUMBERED_MOVE = re.compile(
-    rf"\b(?P<index>\d+|{'|'.join(sorted(_MOVE_ORDINALS, key=len, reverse=True))})\s+(?P<full>полн\w+\s+)?ход\b"
+    rf"\b(?P<index>{_NUMERIC_MOVE_GUARD}\d+|{'|'.join(sorted(_MOVE_ORDINALS, key=len, reverse=True))})"
+    r"\s+(?P<full>полн\w+\s+)?ход\b"
     rf"|\b(?P<full_after>полн\w+\s+)?ход\w*\s+номер\s+"
     rf"(?P<numbered>\d+|{'|'.join(sorted(_NUMBER_WORDS, key=len, reverse=True))})\b"
 )

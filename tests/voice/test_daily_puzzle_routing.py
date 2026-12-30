@@ -55,6 +55,20 @@ from yura_chess.application.command_router import CommandKind, PuzzleQuestion, c
         "задачи на сегодня",
         "сегодняшние задачи",
         "ежедневные задачи",
+        "какие сегодня задачи дня",
+        "повтори задачи дня",
+        "повтори сегодняшние задачи",
+        "задачи дня ещё раз",
+        "задача дня на сегодня ещё раз",
+        "покажи задачу дня на сегодня ещё раз",
+        "задача дня на мат в 1 ход ещё раз",
+        "задача дня на мат в один ход ещё раз",
+        "повтори задачу дня на мат в 1 ход",
+        "Алиса, ну давай задачу дня",
+        "Юра, ну давай задачу дня",
+        "задача дня, Алиса",
+        "давай задачи дня, Алиса",
+        "скажи Юре задачу дня",
     ],
 )
 def test_daily_requests_never_start_practice(phrase: str) -> None:
@@ -78,13 +92,40 @@ def test_daily_requests_never_start_practice(phrase: str) -> None:
         "задача дня на маты в один ход конь эф три",
         "дай задачу дня на мата в один ход пешка е два е четыре",
         "задача дня на маты в 1 ход на завтра",
+        "задачи на завтра",
+        "дай задачи на завтра",
+        "задачи дня на мат в 2 хода",
+        "задача дня мат в 2 хода",
+        "задача дня мат в два хода",
+        "задача дня в 2 хода",
+        "задача дня в два хода",
+        "сегодняшняя задача мат в 2 хода",
     ],
 )
 def test_unsupported_daily_requests_do_not_open_practice(phrase: str) -> None:
-    command = route(phrase, chess.Board())
-    assert command.kind is CommandKind.PUZZLE
-    assert command.move is None
-    assert command.puzzle and command.puzzle.question is PuzzleQuestion.DAILY_UNAVAILABLE
+    for board in (None, chess.Board()):
+        command = route(phrase, board)
+        assert command.kind is CommandKind.PUZZLE
+        assert command.move is None
+        assert command.puzzle and command.puzzle.question is PuzzleQuestion.DAILY_UNAVAILABLE
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "вчерашняя задача",
+        "вчерашние задачи",
+        "задача на вчера",
+        "задачи на вчера",
+        "задачи дня вчера",
+    ],
+)
+def test_expired_daily_requests_do_not_open_practice(phrase: str) -> None:
+    for board in (None, chess.Board()):
+        command = route(phrase, board)
+        assert command.kind is CommandKind.PUZZLE
+        assert command.move is None
+        assert command.puzzle and command.puzzle.question is PuzzleQuestion.DAILY_EXPIRED
 
 
 @pytest.mark.parametrize(
@@ -93,6 +134,10 @@ def test_unsupported_daily_requests_do_not_open_practice(phrase: str) -> None:
         "конь эф три задача дня на маты в один ход",
         "пешка е два е четыре дай задачу дня на маты в один ход",
         "не знаю задача дня на маты в один ход конь эф три",
+        "задача дня мат в 1 ход конь эф три",
+        "задача дня в 1 ход конь эф три",
+        "конь эф три задача дня Алиса",
+        "скажи Юре конь эф три задача дня",
     ],
 )
 def test_move_prefixed_daily_phrase_never_executes_a_move(phrase: str) -> None:
@@ -167,7 +212,14 @@ def test_decline_only_answers_the_pending_puzzle_help_question(phrase: str) -> N
 
 
 @pytest.mark.parametrize(
-    "phrase", ["не хочу задачу дня", "не открывай задачу дня", "не хочу следующую задачу", "не реши задачу"]
+    "phrase",
+    [
+        "не хочу задачу дня",
+        "не открывай задачу дня",
+        "не хочу задачи дня",
+        "не хочу следующую задачу",
+        "не реши задачу",
+    ],
 )
 def test_negated_requests_do_not_open_puzzles(phrase: str) -> None:
     assert route(phrase, chess.Board()).puzzle is None

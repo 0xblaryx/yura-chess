@@ -1177,8 +1177,9 @@ _REVIEW_PATTERNS: tuple[tuple[ReviewQuestion, re.Pattern[str]], ...] = (
 _PUZZLE_START_VERBS = r"дай|давай|покажи|предложи|начни|запусти|открой|хочу|можно|решать|решить|решим|порешаем"
 _DAILY_TARGET = r"задач[ауи] (?:дня|на сегодня)|(?:сегодняшн(?:яя|юю|ие)|ежедневн(?:ая|ую|ые)) задач[ауи]"
 _DAILY_ONE_MOVE = r"(?:мат[аы]? (?:в )?|в )(?:один|1)(?: ход)?"
-_DAILY_ALLOWED_NA = rf"(?:сегодня|{_DAILY_ONE_MOVE})(?: пожалуйста)?$"
+_DAILY_ALLOWED_NA = rf"(?:сегодня|{_DAILY_ONE_MOVE})(?: еще раз)?(?: пожалуйста)?$"
 _DAILY_TAIL = rf"(?:(?: на)? {_DAILY_ONE_MOVE}| на сегодня)(?: пожалуйста)?$"
+_DAILY_UNSUPPORTED_MOVES = r"(?:мат[аы]? (?:в )?|в )(?:(?:два|три|четыре|пять|[2-9])(?: ход(?:а|ов)?)?\b)"
 _IMPERATIVE_DAILY = re.compile(
     rf"^(?:(?:алиса|юра) )?(?:пожалуйста )?реши (?:мне )?(?:пожалуйста )?"
     rf"(?:(?:на )?{_DAILY_ONE_MOVE} )?"
@@ -1247,8 +1248,10 @@ _PUZZLE_PATTERNS: tuple[tuple[PuzzleQuestion, re.Pattern[str]], ...] = (
     (
         PuzzleQuestion.DAILY,
         re.compile(
-            rf"^(?:(?:повтори|повторить|еще раз|давай еще раз|хочу еще раз) (?:мне )?(?:{_DAILY_TARGET})|"
-            rf"(?:(?:хочу )?(?:сыграть|решить|решим|покажи|дай|давай) )?(?:{_DAILY_TARGET}) еще раз)$"
+            rf"^(?:(?:повтори|повторить|еще раз|давай еще раз|хочу еще раз) (?:мне )?(?:{_DAILY_TARGET})"
+            rf"(?:{_DAILY_TAIL}|(?: пожалуйста)?$)|"
+            rf"(?:(?:хочу )?(?:сыграть|решить|решим|покажи|дай|давай) )?(?:{_DAILY_TARGET})"
+            rf"(?:(?: на)? {_DAILY_ONE_MOVE}| на сегодня)? еще раз(?: пожалуйста)?$)"
         ),
     ),
     (
@@ -1266,7 +1269,7 @@ _PUZZLE_PATTERNS: tuple[tuple[PuzzleQuestion, re.Pattern[str]], ...] = (
     (
         PuzzleQuestion.DAILY,
         re.compile(
-            rf"^(?:(?:ну|а) )?(?:(?:алиса|юра) )?(?:пожалуйста )?(?:(?:{_PUZZLE_START_VERBS}|какая) )?"
+            rf"^(?:(?:ну|а) )?(?:(?:алиса|юра) )?(?:пожалуйста )?(?:(?:{_PUZZLE_START_VERBS}|как(?:ая|ие)) )?"
             r"(?:(?:тогда|лучше|мне|пожалуйста) ){0,2}"
             r"(?:решить |решим |сегодня )?"
             r"(?:еще (?:одну )?|друг(?:ую|ая) |нов(?:ую|ая) |следующ(?:ую|ая) )?"
@@ -1291,20 +1294,23 @@ _PUZZLE_PATTERNS: tuple[tuple[PuzzleQuestion, re.Pattern[str]], ...] = (
             r"|^задач[аи]?$|^задачк\w+$|^(шахматн\w*|тактическ\w*) (задач|головоломк|этюд)\w*$"
             r"|^(?:режим|раздел) задач\w*$|^перейдем к задачам$"
             r"|^(шахматн\w* )?(задач|головоломк)\w* (на|моего|по|с|про)"
-            r"|(?:задач|головоломк)\w* (?:на )?мат[аы]? в (?:один(?: ход)?|два(?: хода)?|1(?: ход)?|2(?: хода)?)\b"
+            r"|^(?:пожалуйста )?(?:(?:шахмат\w*|тактическ\w*) )*(?:задач|головоломк)\w* "
+            r"(?:(?:на )?мат[аы]? (?:в (?:один(?: ход)?|два(?: хода)?|1(?: ход)?|2(?: хода)?)"
+            r"|(?:один ход|два хода|1 ход|2 хода))"
+            r"|в (?:один ход|два хода|1 ход|2 хода))(?: пожалуйста)?$"
             r"|^(тактика|головоломка|этюд)$"
             # Anchored, so «тебе мат в 3 хода» stays a remark about the game.
-            r"|^((дай|давай|хочу|покажи)\w* )?мат в (один(?: ход)?|два(?: хода)?|1(?: ход)?|2(?: хода)?)$"
+            r"|^((дай|давай|хочу|покажи)\w* )?мат[аы]? в (один(?: ход)?|два(?: хода)?|1(?: ход)?|2(?: хода)?)$"
             r"|одноходов|двуходов"
         ),
     ),
 )
 
 _DAILY_MENTION = re.compile(rf"(?:{_DAILY_TARGET})\b")
-_DAILY_EXPIRED = re.compile(r"вчерашн\w+ задач|задач[ау](?: дня)? (?:за вчера|на вчера|вчера)\b")
+_DAILY_EXPIRED = re.compile(r"вчерашн\w+ задач|задач[ауи](?: дня)? (?:за вчера|на вчера|вчера)\b")
 _DAILY_UNAVAILABLE = re.compile(
-    rf"задач[ау] на завтра\b|завтрашн\w+ задач|"
-    rf"(?:{_DAILY_TARGET}) (?:завтра|с |по |на (?!{_DAILY_ALLOWED_NA}))"
+    rf"задач[ауи] на завтра\b|завтрашн\w+ задач|"
+    rf"(?:{_DAILY_TARGET}) (?:завтра|с |по |на (?!{_DAILY_ALLOWED_NA})|{_DAILY_UNSUPPORTED_MOVES})"
 )
 _PUZZLE_HELP_DECLINED = re.compile(
     r"(?:(?:алиса|юра|нет|я|мне|пожалуйста) )*не (?:мне )?"
@@ -1326,8 +1332,8 @@ _REFUSAL_WORD = re.compile(r"\bне\b")
 
 # Themes the shipped catalogue actually carries, named the way a player names them.
 _PUZZLE_THEMES: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("mateIn1", re.compile(r"мат в один|мат в 1\b|одноходов")),
-    ("mateIn2", re.compile(r"мат в два|мат в 2\b|двуходов")),
+    ("mateIn1", re.compile(r"мат[аы]? (?:в )?(?:один|1)\b|\bв (?:один|1) ход\b|одноходов")),
+    ("mateIn2", re.compile(r"мат[аы]? (?:в )?(?:два|2)\b|\bв (?:два|2) хода?\b|двуходов")),
     ("fork", re.compile(r"вилк")),
     ("pin", re.compile(r"связк")),
     ("skewer", re.compile(r"сквозн|шампур")),
@@ -1384,7 +1390,10 @@ def route(
 ) -> RoutedCommand:
     """Classify `utterance`; `board` is `None` when there is no game to move in."""
     routed = _route_once(utterance, board, pending, last_heard, confidence_threshold)
-    if routed.kind is not CommandKind.UNKNOWN:
+    empty_clarify = (
+        routed.kind is CommandKind.CLARIFY and routed.clarification is not None and not routed.clarification.candidates
+    )
+    if routed.kind is not CommandKind.UNKNOWN and not empty_clarify:
         return routed
     relayed = False
     addressed = routed.normalized.text
@@ -1401,6 +1410,15 @@ def route(
     if addressed == routed.normalized.text or not addressed:
         return routed
     retried = _route_once(addressed, board, pending, last_heard, confidence_threshold)
+    if empty_clarify:
+        if retried.kind not in {
+            CommandKind.UNKNOWN,
+            CommandKind.CLARIFY,
+            CommandKind.MOVE,
+            CommandKind.ILLEGAL_MOVE,
+        }:
+            return replace(retried, normalized=routed.normalized, addressed=addressed)
+        return routed
     if retried.kind is not CommandKind.UNKNOWN:
         return replace(retried, normalized=routed.normalized, addressed=addressed)
     if relayed:
