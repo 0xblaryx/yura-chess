@@ -382,6 +382,7 @@ class ReviewPrecomputer:
             return "done", valued
         finally:
             self._active_jobs.pop(job.key, None)
+            self._prune_ply_version(job.key)
 
     async def _load_missing(self, job: _ReviewJob) -> tuple[GameState, list[int]] | None:
         def load(session: Session) -> tuple[GameState, tuple[AnalysisCheckpoint, ...]] | None:

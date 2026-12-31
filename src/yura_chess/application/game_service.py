@@ -563,7 +563,7 @@ class GameService:
                     token=token,
                     player_move=player_move,
                     observed=observed,
-                    owed=player_move is not None,
+                    owed=player_move is not None and (created or player_move != move_uci),
                 )
 
             if state.status is not GameStatus.ACTIVE:
