@@ -1370,6 +1370,15 @@ def test_help_navigation_is_matched_before_the_new_game_command() -> None:
         ("доска по моему цвету", PreferenceChange(board_orientation=BoardOrientation.PLAYER)),
         ("выключи игровые звуки", PreferenceChange(sounds_enabled=False)),
         ("играем со звуками", PreferenceChange(sounds_enabled=True)),
+        ("скрой доску", PreferenceChange(show_board=False)),
+        ("убери доску с экрана", PreferenceChange(show_board=False)),
+        ("убери шахматную доску с экрана", PreferenceChange(show_board=False)),
+        ("не показывай доску", PreferenceChange(show_board=False)),
+        ("выключи доску", PreferenceChange(show_board=False)),
+        ("верни доску", PreferenceChange(show_board=True)),
+        ("включи доску на экране", PreferenceChange(show_board=True)),
+        ("показывай доску", PreferenceChange(show_board=True)),
+        ("покажи доску на экране", PreferenceChange(show_board=True)),
     ],
 )
 def test_settings_commands_never_reach_move_resolution(utterance: str, expected: PreferenceChange) -> None:
@@ -1960,9 +1969,42 @@ def test_asr_variants_of_taking_a_move_back_still_undo(utterance: str) -> None:
     assert route(utterance, chess.Board()).kind is CommandKind.UNDO
 
 
-@pytest.mark.parametrize("utterance", ["поверни доску", "поверни доску чей ход"])
+@pytest.mark.parametrize(
+    "utterance",
+    [
+        "поверни доску",
+        "поверни доску чей ход",
+        "верни доску чей ход",
+        "верни доску твой ход",
+        "верни доску с последним ходом",
+        "верни картинку чей ход",
+        "верни к партии чей ход",
+        "верни к игре твой ход",
+        "верни меня к партии ходи",
+    ],
+)
 def test_turning_the_board_is_not_taking_a_move_back(utterance: str) -> None:
     assert route(utterance, chess.Board()).kind is not CommandKind.UNDO
+
+
+@pytest.mark.parametrize(
+    "utterance",
+    [
+        "вернуться к партии",
+        "хочу вернуться к партии",
+        "пожалуйста вернемся к партии",
+        "да вернемся к партии",
+    ],
+)
+def test_return_to_game_prefixes_route_as_explicit_return(utterance: str) -> None:
+    routed = route(utterance, chess.Board())
+
+    assert routed.kind is CommandKind.CONTINUE
+    assert routed.return_to_game is True
+
+
+def test_negated_return_to_game_is_not_routed() -> None:
+    assert route("не хочу вернуться к партии", chess.Board()).kind is CommandKind.UNKNOWN
 
 
 @pytest.mark.parametrize(
@@ -2088,7 +2130,7 @@ def test_disabling_the_trainer_is_not_heard_as_enabling_it(utterance: str) -> No
         ("не надо выключать шахматы", CommandKind.UNKNOWN),
         ("выключи шахматного тренера", CommandKind.UNKNOWN),
         ("надоела эта шахматная задача", CommandKind.UNKNOWN),
-        ("убери шахматную доску с экрана", CommandKind.UNKNOWN),
+        ("убери шахматную доску с экрана", CommandKind.PREFERENCE),
         ("пока пока пешка е два е четыре", CommandKind.MOVE),
         ("я пока пока думаю конь эф три", CommandKind.MOVE),
         ("хватит давай другую партию", CommandKind.UNKNOWN),

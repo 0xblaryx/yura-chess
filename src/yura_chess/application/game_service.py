@@ -219,7 +219,14 @@ class GameService:
             settles_owed_reply=pending is not None,
         )
 
-    async def continue_game(self, owner_key: str, game_id: str, request: RequestContext) -> TurnResult:
+    async def continue_game(
+        self,
+        owner_key: str,
+        game_id: str,
+        request: RequestContext,
+        *,
+        detail: str | None = None,
+    ) -> TurnResult:
         """Report the position, resuming an engine reply that a previous request left owed."""
         with session_scope(self._session_factory) as session:
             repository = GameRepository(session)
@@ -228,7 +235,7 @@ class GameService:
             if not created and replay.response_payload is not None:
                 return TurnResult.from_payload(replay.response_payload)
             if not self._engine_to_move(state):
-                return self._finalize(repository, replay, TurnResult.from_state(state, TurnStatus.OK))
+                return self._finalize(repository, replay, TurnResult.from_state(state, TurnStatus.OK, detail=detail))
             pending = state.pending_engine_turn
         return await self._play_engine_move(
             owner_key,
@@ -237,6 +244,7 @@ class GameService:
             player_move=pending.player_move_uci if pending else None,
             request=request,
             settles_owed_reply=pending is not None,
+            detail=detail,
         )
 
     def load_game(self, owner_key: str, game_id: str) -> GameState:
@@ -431,7 +439,14 @@ class GameService:
             )
             return _stored_level_change(replay) if replay is not None else None
 
-    async def resume_request(self, owner_key: str, request: RequestContext) -> TurnResult | None:
+    async def resume_request(
+        self,
+        owner_key: str,
+        request: RequestContext,
+        *,
+        settles_owed_reply: bool = False,
+        detail: str | None = None,
+    ) -> TurnResult | None:
         """Resume a claimed turn before state-dependent speech routing can reinterpret it."""
         with session_scope(self._session_factory) as session:
             repository = GameRepository(session)
@@ -450,16 +465,19 @@ class GameService:
                 return None
             state = repository.load(replay.game_id, owner_key)
             if not self._engine_to_move(state):
-                return self._finalize(repository, replay, TurnResult.from_state(state, TurnStatus.OK))
+                return self._finalize(repository, replay, TurnResult.from_state(state, TurnStatus.OK, detail=detail))
             pending = state.pending_engine_turn
-        # This request never answered, so nothing has named the move yet: the retry
-        # of a timed-out move still owes the player the confirmation of it.
+        # A timed-out move retry still owes confirmation of the player's move; a
+        # continuation retry («продолжить» / «вернуться к партии») settles an
+        # earlier owed reply without re-announcing the old move.
         return await self._play_engine_move(
             owner_key,
             state,
             pending.token if pending else None,
             pending.player_move_uci if pending else None,
             request,
+            settles_owed_reply=settles_owed_reply and pending is not None,
+            detail=detail,
         )
 
     async def play_move(
@@ -647,6 +665,7 @@ class GameService:
         player_move: str | None,
         request: RequestContext,
         settles_owed_reply: bool = False,
+        detail: str | None = None,
     ) -> TurnResult:
         """Search with no transaction open, then settle the turn in transaction B."""
         try:
@@ -727,6 +746,7 @@ class GameService:
                 player_move=player_move,
                 engine_move=engine_move,
                 outcome=outcome,
+                detail=detail,
                 settles_owed_reply=settles_owed_reply,
             )
             return self._finalize(repository, replay, result)

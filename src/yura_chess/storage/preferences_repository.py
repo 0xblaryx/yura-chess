@@ -34,6 +34,7 @@ def _to_preferences(row: PlayerPreferencesRow) -> PlayerPreferences:
         notation_style=NotationStyle(row.notation_style),
         board_orientation=BoardOrientation(row.board_orientation),
         default_mode=GameMode(row.default_mode),
+        show_board=row.show_board,
         sounds_enabled=row.sounds_enabled,
         engine_skill_level=row.engine_skill_level,
     )
@@ -97,5 +98,6 @@ class PreferencesRepository:
         row.notation_style = preferences.notation_style.value
         row.board_orientation = preferences.board_orientation.value
         row.default_mode = preferences.default_mode.value
+        row.show_board = preferences.show_board
         row.sounds_enabled = preferences.sounds_enabled
         row.engine_skill_level = preferences.engine_skill_level

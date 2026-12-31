@@ -64,13 +64,18 @@ DASHBOARD_CSS = """
       text-decoration: none;
       transition: border-color 180ms ease, background 180ms ease, transform 420ms var(--spring);
     }
+    .stats-summary-link:focus-visible, .stats-tab:focus-visible { outline: 2px solid var(--gold); outline-offset: 3px; }
+    .stats-tab.active:focus-visible, .stats-metric-submit:focus-visible { outline: 2px solid var(--text); outline-offset: 3px; }
     .stats-summary-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
     .stats-summary-card { min-width: 0; padding: 10px 20px; border-left: 1px solid var(--line); }
     .stats-summary-card:first-child { border-left: 0; }
     .stats-summary-value { color: var(--gold); font-size: clamp(28px, 4vw, 42px); font-weight: 850; line-height: 1; }
     .stats-summary-label { margin-top: 8px; color: var(--muted); font-size: 15px; line-height: 1.35; overflow-wrap: break-word; }
     .stats { scroll-margin-top: 20px; }
-    .stats-top { display: flex; justify-content: space-between; align-items: end; gap: 24px; }
+    @media (min-width: 761px) {
+      .stats { scroll-margin-top: 7rem; }
+    }
+    .stats-top { display: flex; justify-content: space-between; align-items: center; gap: 24px; }
     .stats-muted { color: var(--muted); }
     .stats-tabs { display: flex; gap: 7px; flex-wrap: wrap; }
     .stats-tab {
@@ -83,14 +88,14 @@ DASHBOARD_CSS = """
     }
     .stats-tab.active { border-color: var(--gold); background: var(--gold); color: #241d12; font-weight: 800; }
     .stats-panel { margin-top: 18px; padding: 22px; border: 1px solid var(--line); border-radius: 18px; background: #1d1c19; }
-    .stats-panel h3 { margin: 0 0 16px; font-size: 20px; }
+    .stats-panel h2, .stats-panel h3 { margin: 0 0 16px; font-size: 20px; color: var(--gold); }
     .stats-panel-top { display: flex; justify-content: space-between; align-items: center; gap: 14px; flex-wrap: wrap; margin-bottom: 16px; }
-    .stats-panel-top h3 { margin: 0; }
+    .stats-panel-top h2, .stats-panel-top h3 { margin: 0; }
     /* Switching the metric replaces the panel, so the heading and the pill are new
        elements every time. Named view transitions morph the old pair into the new
        one — the pill glides to the width of the longer label instead of jumping. */
     @media (prefers-reduced-motion: no-preference) {
-      .stats-panel-top h3 { view-transition-name: stats-chart-title; }
+      .stats-panel-top h2, .stats-panel-top h3 { view-transition-name: stats-chart-title; }
       .stats-metric { view-transition-name: stats-metric; }
       ::view-transition-group(stats-metric) { animation-duration: 420ms; animation-timing-function: var(--spring); }
       ::view-transition-group(stats-chart-title) { animation-duration: 420ms; animation-timing-function: var(--spring); }
@@ -274,9 +279,8 @@ DASHBOARD_CSS = """
       border-bottom-color: transparent;
       border-top-color: #4c4638;
     }
-    /* Hover is the mouse affordance; aria-expanded is the state the script owns,
-       so keyboard, touch and Escape all go through the same switch. */
-    .stats-hint:hover + .stats-tip,
+    /* aria-expanded is the state the script owns for keyboard, touch and Escape;
+       hover stays inside @media (hover: hover) so touch devices do not stick open. */
     .stats-hint[aria-expanded="true"] + .stats-tip {
       opacity: 1;
       visibility: visible;
@@ -289,6 +293,7 @@ DASHBOARD_CSS = """
     .stats-card:focus-within,
     .stats-card:has(.stats-hint[aria-expanded="true"]) { z-index: 4; }
     @media (hover: hover) {
+      .stats-hint:hover + .stats-tip { opacity: 1; visibility: visible; transform: none; }
       .stats-summary-link:hover { border-color: var(--gold); background: #e8bd6610; transform: translateY(-2px); }
       .stats-tab:hover { color: var(--gold); border-color: var(--gold); transform: translateY(-2px) scale(1.03); }
       .stats-tab.active:hover { color: #241d12; }
@@ -383,12 +388,14 @@ def render_dashboard(
     # The bars are a picture of the table below them, so they are hidden outright
     # rather than labelled: role="img" flattens its children out of the
     # accessibility tree, which left the whole chart as one contentless label.
-    rows = "".join(f'<tr><th scope="row">{day:%d.%m.%Y}</th><td>{value}</td></tr>' for day, value in series)
+    date_column = "Дата" if snapshot.period == "month" else "Месяц"
+    row_format = "%d.%m.%Y" if snapshot.period == "month" else "%m.%Y"
+    rows = "".join(f'<tr><th scope="row">{day:{row_format}}</th><td>{_ru(value)}</td></tr>' for day, value in series)
     # Visually hidden rather than behind a disclosure: the audience this site is
     # built for should not have to open anything to reach what the chart shows.
     table = f"""<div class="visually-hidden"><table class="stats-table">
         <caption>{chart_title}</caption>
-        <thead><tr><th scope="col">Дата</th><th scope="col">{column}</th></tr></thead>
+        <thead><tr><th scope="col">{date_column}</th><th scope="col">{column}</th></tr></thead>
         <tbody>{rows}</tbody>
       </table></div>"""
     periods = "".join(
@@ -399,11 +406,12 @@ def render_dashboard(
     )
     generated = snapshot.generated_at.replace(tzinfo=ZoneInfo("UTC")).astimezone(ZoneInfo("Europe/Moscow"))
     heading = "<h2>Статистика</h2>" if show_heading else ""
+    panel_heading = "h3" if show_heading else "h2"
     return f"""<section id="statistics" class="stats" aria-label="Подробная статистика">
       <div class="stats-top"><div>{heading}<div class="stats-muted">Обновлено {generated:%d.%m.%Y %H:%M} МСК</div></div><nav class="stats-tabs" aria-label="Период статистики">{periods}</nav></div>
-      <div class="stats-panel"><h3>{_TOTAL_TITLES[snapshot.period]}</h3>{_cards(snapshot.totals)}</div>
+      <div class="stats-panel"><{panel_heading}>{_TOTAL_TITLES[snapshot.period]}</{panel_heading}>{_cards(snapshot.totals)}</div>
       <div class="stats-panel" id="statistics-chart">
-        <div class="stats-panel-top"><h3>{chart_title}</h3>{_metric_picker(snapshot.period, metric)}</div>
+        <div class="stats-panel-top"><{panel_heading}>{chart_title}</{panel_heading}>{_metric_picker(snapshot.period, metric)}</div>
         <div class="stats-chart" aria-hidden="true">{bars}</div>
         {table}
       </div>
@@ -412,7 +420,7 @@ def render_dashboard(
 
 def render_dashboard_unavailable() -> str:
     return f"""<section id="statistics" class="stats" aria-label="Подробная статистика">
-      <p>{_UNAVAILABLE}</p>
+      <p>{_UNAVAILABLE}. Попробуйте обновить страницу позже.</p>
     </section>"""
 
 

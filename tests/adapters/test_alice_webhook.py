@@ -1866,3 +1866,66 @@ async def test_replayed_puzzle_reply_preserves_variant_when_alice_cache_is_empty
                 select(UsageRequestRow).where(UsageRequestRow.daily_prompt_kind == "practice_solved")
             ).all()
             assert len(marked) == 1
+
+
+class _StubBoardImages:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def image_id_for(self, position_hash: str, render: object, timeout: float) -> str:
+        self.calls += 1
+        return f"img-{self.calls}"
+
+
+async def test_hide_and_show_board_suppresses_and_restores_webhook_card(
+    session_factory: sessionmaker[Session],
+) -> None:
+    images = _StubBoardImages()
+    async with build_client(session_factory) as client:
+        client._transport.app.state.board_images = images  # type: ignore[attr-defined]
+        started = (
+            await client.post(
+                "/alice/webhook", json=alice_request(1, command="новая игра белыми", new=True, screen=True)
+            )
+        ).json()
+        assert "card" in started["response"]
+        assert images.calls == 1
+
+        hidden = (
+            await client.post(
+                "/alice/webhook",
+                json=alice_request(2, command="скрой доску", session_state=started["session_state"], screen=True),
+            )
+        ).json()
+        assert "card" not in hidden["response"]
+        assert images.calls == 1
+
+        moved = (
+            await client.post(
+                "/alice/webhook",
+                json=alice_request(
+                    3, command="пешка е два е четыре", session_state=hidden["session_state"], screen=True
+                ),
+            )
+        ).json()
+        assert "card" not in moved["response"]
+        assert images.calls == 1
+
+        # Text cards (help ItemsList) still render while the board picture is hidden.
+        helped = (
+            await client.post(
+                "/alice/webhook",
+                json=alice_request(4, command="помощь", session_state=moved["session_state"], screen=True),
+            )
+        ).json()
+        assert helped["response"]["card"]["type"] == "ItemsList"
+        assert images.calls == 1
+
+        restored = (
+            await client.post(
+                "/alice/webhook",
+                json=alice_request(5, command="верни доску", session_state=helped["session_state"], screen=True),
+            )
+        ).json()
+        assert "card" in restored["response"]
+        assert images.calls == 2

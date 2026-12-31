@@ -395,6 +395,34 @@ class PuzzleService:
             if repository.is_current(owner_key, open_puzzle.attempt):
                 self._close(repository, open_puzzle.attempt, showed_solution=False)
 
+    def exit_without_game(
+        self,
+        owner_key: str,
+        request: RequestContext,
+        open_puzzle: OpenPuzzle | None,
+    ) -> PuzzleReply:
+        """Atomically claim the request, close an open puzzle, and report no unfinished game."""
+
+        def step(session: Session) -> PuzzleReply:
+            games = GameRepository(session)
+            replay, created = self._claim(games, owner_key, request)
+            if not created:
+                return _stored_reply(replay) or PuzzleReply(
+                    Speech.of("Выхожу из задач. Незаконченных партий нет. Скажите «новая игра»."),
+                    active=False,
+                )
+            puzzles = PuzzleRepository(session)
+            if open_puzzle is not None and puzzles.is_current(owner_key, open_puzzle.attempt):
+                self._close(puzzles, open_puzzle.attempt, showed_solution=False)
+            prefix = "Выхожу из задач. " if open_puzzle is not None else ""
+            reply = PuzzleReply(
+                Speech.of(f"{prefix}Незаконченных партий нет. Скажите «новая игра»."),
+                active=False,
+            )
+            return self._finalize(games, replay, reply)
+
+        return run_transaction_with_deadlock_retry(self._session_factory, step)
+
     @staticmethod
     def resume_prompt(open_puzzle: OpenPuzzle) -> Speech:
         """Ask about the unfinished puzzle, not about an unfinished game."""

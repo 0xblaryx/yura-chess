@@ -77,6 +77,7 @@ def test_schema_holds_only_owner_scoped_preferences() -> None:
         "notation_style",
         "board_orientation",
         "default_mode",
+        "show_board",
         "sounds_enabled",
         "engine_skill_level",
         "created_at",
@@ -182,6 +183,7 @@ def test_saving_twice_updates_the_single_row(session: Session, preferences: Pref
         notation_style=NotationStyle.SHORT,
         board_orientation=BoardOrientation.BLACK,
         default_mode=GameMode.TRAINING,
+        show_board=False,
         sounds_enabled=False,
     )
 

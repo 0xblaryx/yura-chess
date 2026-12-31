@@ -222,3 +222,22 @@ def test_dashboard_uses_russian_plural_forms(
 
 def test_content_headings_have_space_from_the_preceding_block() -> None:
     assert "section > h2:not(:first-child) { margin-top: 26px; }" in SITE_CSS
+
+
+def test_standalone_dashboard_promotes_panel_headings_and_formats_monthly_table() -> None:
+    current = snapshot()
+    monthly = DashboardSnapshot(
+        current.source,
+        "all",
+        current.generated_at,
+        current.totals,
+        (DailyUsage(date(2026, 7, 1), engaged_games=1234),),
+    )
+    html = render_dashboard(monthly, "engaged_games", show_heading=False)
+
+    assert "<h2>За всё время</h2>" in html
+    assert "<h2>Партии с ходом по месяцам · всё время</h2>" in html
+    assert '<th scope="col">Месяц</th>' in html
+    assert '<tr><th scope="row">07.2026</th><td>1\u00a0234</td></tr>' in html
+    assert "01.07.2026" not in html
+    assert "@media (hover: hover) {\n      .stats-hint:hover + .stats-tip" in DASHBOARD_CSS

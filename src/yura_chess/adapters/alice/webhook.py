@@ -317,9 +317,12 @@ def _card_for(reply: ConversationReply | None, has_screen: bool) -> BoardCard | 
     """The picture or listing this answer may show; a voice-only device gets none."""
     if reply is None or not has_screen:
         return None
+    hide_board = reply.preferences is not None and not reply.preferences.show_board
     if reply.card is not None:
+        if hide_board and isinstance(reply.card, BoardCard):
+            return None
         return reply.card
-    if reply.turn is None:
+    if reply.turn is None or hide_board:
         return None
     orientation = reply.preferences.orientation_for(reply.turn.player_color) if reply.preferences else None
     return compose_board_card(reply.turn, has_screen, orientation)

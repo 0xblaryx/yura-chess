@@ -140,6 +140,7 @@ class PreferenceChange:
     pause_style: PauseStyle | None = None
     notation_style: NotationStyle | None = None
     board_orientation: BoardOrientation | None = None
+    show_board: bool | None = None
     sounds_enabled: bool | None = None
 
     def apply(self, preferences: PlayerPreferences) -> PlayerPreferences:
@@ -149,6 +150,7 @@ class PreferenceChange:
             pause_style=self.pause_style or preferences.pause_style,
             notation_style=self.notation_style or preferences.notation_style,
             board_orientation=self.board_orientation or preferences.board_orientation,
+            show_board=self.show_board if self.show_board is not None else preferences.show_board,
             sounds_enabled=(self.sounds_enabled if self.sounds_enabled is not None else preferences.sounds_enabled),
         )
 
@@ -321,6 +323,8 @@ class RoutedCommand:
     screen: ScreenRequest | None = None
     # Number of complete player+engine turns requested by an undo command.
     undo_count: int = 1
+    # Explicit «вернуться к партии» request, distinct from generic CONTINUE.
+    return_to_game: bool = False
     # The phrase without the name it was addressed by, for parsers that read it again.
     addressed: str | None = None
 
@@ -723,6 +727,13 @@ def parse_screen(text: str) -> ScreenRequest | None:
     return None
 
 
+_RETURN_TO_GAME = re.compile(
+    r"^(?:(?:алиса|юра) )?(?:(?:да|ага|хорошо|ладно) )?(?:пожалуйста )?"
+    r"(?:(?:я )?хочу |давай )?"
+    r"(?:вернут?ься|вернемся|верни(?:сь|те| меня)?) к (?:игре|партии)(?: пожалуйста)?$"
+)
+
+
 _CONTROL_PATTERNS: tuple[tuple[CommandKind, re.Pattern[str]], ...] = (
     (CommandKind.REPEAT_HEARD, re.compile(r"что (ты )?(услышал[аи]?|понял[аи]?|разобрал[аи]?)|что я сказал")),
     (
@@ -756,7 +767,9 @@ _CONTROL_PATTERNS: tuple[tuple[CommandKind, re.Pattern[str]], ...] = (
     (
         CommandKind.UNDO,
         re.compile(
-            r"\b(?:отмен(?:и|ить)|откат(?:и|ить)|верн(?:и|уть))\b(?: [а-я0-9]+){0,3} ход\w*\b|"
+            r"\b(?:отмен(?:и|ить)|откат(?:и|ить))\b(?: [а-я0-9]+){0,3} ход\w*\b|"
+            # Board/image and return-to-game phrases after «верни» must never undo a move.
+            r"\bверн(?:и|уть)\b(?: (?!доск\w*\b|картинк\w*\b|экран\w*\b|к (?:игре|партии)\b)[а-я0-9]+){0,3} ход\w*\b|"
             # Anchored noun form: «как работает отмена хода» and «отмена партии чей ход» must never undo.
             r"^(?:(?:а |ну )?отмена (?:(?:последн\w*|предыдущ\w*|полн\w*|\d+|одного|двух|трех) )?"
             r"(?:полн\w* )?ход(?:а|ов)?(?: пожалуйста)?)$|"
@@ -784,7 +797,7 @@ _CONTROL_PATTERNS: tuple[tuple[CommandKind, re.Pattern[str]], ...] = (
         re.compile(
             r"^(?:алиса )?(?:(?:да|ага) )?(?:давай )?"
             r"продолж(?:ай|айте|аем|и|ите|им|ить)?(?: (?:игру|партию|последнюю партию))?(?: пожалуйста)?$|"
-            r"^(?:алиса )?(?:теперь )?твой ход$|^вернемся к (?:игре|партии)$"
+            r"^(?:алиса )?(?:теперь )?твой ход$|" + _RETURN_TO_GAME.pattern
         ),
     ),
     (
@@ -1002,6 +1015,32 @@ def _sound_preference(text: str) -> PreferenceChange | None:
     return None
 
 
+# Screen board visibility toggle: fullmatch keeps bare «покажи доску» on
+# POSITION_QUERY, «покажи доску за белых» on orientation, «покажи доску на весь
+# экран» on SCREEN, and physical-board remarks («убери шахматную доску играть не
+# будем») out of preferences.
+_BOARD_HIDE_COMMAND = re.compile(
+    r"^(?:(?:алиса|юра) )?(?:пожалуйста )?"
+    r"(?:(?:скрой|скрывай|спрячь|убери|выключи|отключи)\w*\s+(?:шахматн\w+\s+)?(?:доск\w*|картинк\w*)"
+    r"(?:\s+(?:с экрана|на экране))?|"
+    r"не показывай\w*\s+(?:шахматн\w+\s+)?(?:доск\w*|картинк\w*)(?:\s+на экране)?|"
+    r"(?:игра\w*\s+)?без\s+(?:шахматн\w+\s+)?доск\w*\s+на экране)(?: пожалуйста)?$"
+)
+_BOARD_SHOW_COMMAND = re.compile(
+    r"^(?:(?:алиса|юра) )?(?:пожалуйста )?"
+    r"(?:(?:верни|включи|показывай)\w*\s+(?:шахматн\w+\s+)?(?:доск\w*|картинк\w*)(?:\s+на экран\w*)?|"
+    r"покажи\s+(?:шахматн\w+\s+)?(?:доск\w*|картинк\w*)\s+на экране)(?: пожалуйста)?$"
+)
+
+
+def _board_visibility_preference(text: str) -> PreferenceChange | None:
+    if _BOARD_HIDE_COMMAND.fullmatch(text):
+        return PreferenceChange(show_board=False)
+    if _BOARD_SHOW_COMMAND.fullmatch(text):
+        return PreferenceChange(show_board=True)
+    return None
+
+
 # Settings are matched before the control table, so «говори медленнее» is a
 # preference while «повтори медленно» stays a repeat of the previous answer.
 # «покажи полную нотацию» and «что такое полная нотация» ask about the notation rather than set it.
@@ -1205,7 +1244,7 @@ _IMPERATIVE_START = re.compile(
 _PUZZLE_PATTERNS: tuple[tuple[PuzzleQuestion, re.Pattern[str]], ...] = (
     (
         PuzzleQuestion.EXIT,
-        re.compile(r"(выйти|выход|закончить|хватит|стоп)\w*( из)? задач|вернут?ься к партии|вернемся к партии"),
+        re.compile(r"(выйти|выход|закончить|хватит|стоп)\w*( из)? задач"),
     ),
     (
         PuzzleQuestion.SOLUTION,
@@ -1556,6 +1595,7 @@ def _route_once(
                 level=level_asked,
                 screen=screen_asked,
                 undo_count=_undo_count(normalized.text) if kind is CommandKind.UNDO else 1,
+                return_to_game=kind is CommandKind.CONTINUE and _RETURN_TO_GAME.fullmatch(normalized.text) is not None,
             )
 
     if _DAILY_MENTION.search(normalized.text) and not _START_REFUSED.search(normalized.text):
@@ -1608,6 +1648,9 @@ def parse_preference(text: str) -> PreferenceChange | None:
     sound = _sound_preference(text)
     if sound is not None:
         return sound
+    visibility = _board_visibility_preference(text)
+    if visibility is not None:
+        return visibility
     asked_about = _NOTATION_QUESTION.search(text) is not None
     for change, pattern in _PREFERENCE_PATTERNS:
         if pattern.search(text):

@@ -84,7 +84,8 @@ def test_daily_help_explains_confirmation_and_free_repeats(mode: HelpMode) -> No
     assert "«нет» сохранит" in combined
     assert "На тренировке отвечаю сразу" in combined
     assert "«следующая задача» открывает тренировку" in combined
-    assert "«вернуться к партии», затем «продолжить»" in combined
+    assert "«вернуться к партии»" in combined
+    assert "затем «продолжить»" not in combined
     assert "повтори задачу" in combined
     for speech in pages:
         assert len(speech.text) <= TEXT_LIMIT
@@ -100,6 +101,8 @@ def test_settings_help_names_the_sound_switch() -> None:
 
     assert "«включи звуки»" in speech
     assert "«выключи звуки»" in speech
+    assert "«скрой доску»" in speech
+    assert "«верни доску»" in speech
 
 
 @pytest.mark.parametrize("mode", list(HelpMode))

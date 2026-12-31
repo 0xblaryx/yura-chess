@@ -19,6 +19,7 @@ __all__ = [
     "DEFAULT_GAME_MODE",
     "DEFAULT_NOTATION_STYLE",
     "DEFAULT_PAUSE_STYLE",
+    "DEFAULT_SHOW_BOARD",
     "DEFAULT_SOUNDS_ENABLED",
     "BoardOrientation",
     "DetailLevel",
@@ -67,6 +68,7 @@ DEFAULT_PAUSE_STYLE = PauseStyle.NORMAL
 DEFAULT_NOTATION_STYLE = NotationStyle.FULL
 DEFAULT_BOARD_ORIENTATION = BoardOrientation.PLAYER
 DEFAULT_GAME_MODE = GameMode.GAME
+DEFAULT_SHOW_BOARD = True
 DEFAULT_SOUNDS_ENABLED = True
 
 
@@ -78,6 +80,7 @@ class PlayerPreferences:
     notation_style: NotationStyle = DEFAULT_NOTATION_STYLE
     board_orientation: BoardOrientation = DEFAULT_BOARD_ORIENTATION
     default_mode: GameMode = DEFAULT_GAME_MODE
+    show_board: bool = DEFAULT_SHOW_BOARD
     sounds_enabled: bool = DEFAULT_SOUNDS_ENABLED
     engine_skill_level: int | None = None
 

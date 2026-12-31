@@ -4416,3 +4416,126 @@ async def test_addressed_color_fact_puzzle_color_and_active_game_dictation_guard
     assert "ходов еще не было" in fresh_dictate.speech.text
     assert "Ход 1." not in fresh_dictate.speech.text
     assert fresh_dictate.state.game_id == fresh_confirm.state.game_id
+
+
+async def test_return_to_game_closes_puzzle_and_resumes_in_one_turn(
+    session_factory: sessionmaker[Session],
+    offline_settings: Settings,
+) -> None:
+    conversation = subject(session_factory, offline_settings)
+
+    # No active game: «вернуться к партии» closes the puzzle atomically with replay claim.
+    opened_alone = await conversation.handle(OWNER, "дай задачу", context(1, new=True))
+    no_game = await conversation.handle(OWNER, "вернуться к партии", context(2), opened_alone.state)
+    assert PuzzleService(session_factory).find_open(OWNER) is None
+    assert "Выхожу из задач." in no_game.speech.text
+    assert "Незаконченных партий нет" in no_game.speech.text
+
+    # Delayed duplicate after opening a new puzzle B must NOT close puzzle B.
+    puzzle_b = await conversation.handle(OWNER, "дай задачу", context(3), no_game.state)
+    open_b = PuzzleService(session_factory).find_open(OWNER)
+    assert open_b is not None
+    replayed_no_game = await conversation.handle(OWNER, "вернуться к партии", context(2), puzzle_b.state)
+    still_b = PuzzleService(session_factory).find_open(OWNER)
+    assert still_b is not None and still_b.attempt.puzzle_id == open_b.attempt.puzzle_id
+    assert replayed_no_game.speech.text == no_game.speech.text
+    assert replayed_no_game.card is None
+
+    # Reopening an unsolved puzzle (pending PUZZLE prompt) with no active game still returns cleanly.
+    prompted_no_game = await conversation.handle(OWNER, "", context(4, new=True), ConversationState())
+    left_from_prompt = await conversation.handle(OWNER, "вернуться к партии", context(5), prompted_no_game.state)
+    assert PuzzleService(session_factory).find_open(OWNER) is None
+    assert "Незаконченных партий нет" in left_from_prompt.speech.text
+    assert "Скажите «да» или «нет»" not in left_from_prompt.speech.text
+
+    # Retained resigned game with no open puzzle must report no unfinished game, not «Ваш ход»,
+    # and claim the replay so a delayed duplicate cannot close a puzzle opened later.
+    with session_scope(session_factory) as session:
+        repo = GameRepository(session)
+        resigned = repo.create_game(OWNER, PlayerColor.WHITE)
+        resigned = repo.append_moves(
+            resigned.id, OWNER, resigned.revision, ("e2e4", "e7e5"), status=GameStatus.RESIGNED
+        )
+    resigned_state = ConversationState(game_id=resigned.id, revision=resigned.revision)
+    after_resigned = await conversation.handle(OWNER, "вернуться к партии", context(6), resigned_state)
+    assert "Незаконченных партий нет" in after_resigned.speech.text
+    assert "Ваш ход" not in after_resigned.speech.text
+
+    opened_after_resigned = await conversation.handle(OWNER, "дай задачу", context(10), after_resigned.state)
+    open_after = PuzzleService(session_factory).find_open(OWNER)
+    assert open_after is not None
+    replayed_no_puzzle = await conversation.handle(OWNER, "вернуться к партии", context(6), opened_after_resigned.state)
+    still_after = PuzzleService(session_factory).find_open(OWNER)
+    assert still_after is not None and still_after.attempt.puzzle_id == open_after.attempt.puzzle_id
+    assert replayed_no_puzzle.speech.text == after_resigned.speech.text
+    assert replayed_no_puzzle.card is None
+    await conversation.handle(OWNER, "выйти из задач", context(11), opened_after_resigned.state)
+
+    # Active game with moves: «вернуться к партии» from reopened puzzle resume prompt closes puzzle and resumes.
+    with session_scope(session_factory) as session:
+        repo = GameRepository(session)
+        active = repo.create_game(OWNER, PlayerColor.WHITE)
+        active = repo.append_moves(active.id, OWNER, active.revision, ("e2e4", "e7e5"))
+    game_state = ConversationState(game_id=active.id, revision=active.revision)
+
+    await conversation.handle(OWNER, "дай задачу", context(7), game_state)
+    assert PuzzleService(session_factory).find_open(OWNER) is not None
+    prompted = await conversation.handle(OWNER, "", context(8, new=True), ConversationState())
+    assert prompted.state.pending_action is not None and prompted.state.pending_action.kind is CommandKind.PUZZLE
+
+    returned = await conversation.handle(OWNER, "вернуться к партии", context(9), prompted.state)
+    assert PuzzleService(session_factory).find_open(OWNER) is None
+    assert returned.state.game_id == active.id
+    assert "Возвращаемся к партии." in returned.speech.text
+    assert "e7" in returned.speech.text and "e5" in returned.speech.text
+    assert "Ваш ход." in returned.speech.text
+
+    # Replaying the exact same request reproduces the exact return recap and last_reply.
+    replayed = await conversation.handle(OWNER, "вернуться к партии", context(9), prompted.state)
+    assert replayed.state.game_id == active.id
+    assert replayed.state.revision == active.revision
+    assert replayed.speech.text == returned.speech.text
+    assert replayed.state.last_reply == returned.state.last_reply
+
+    # Interrupted engine search on an owed reply during «вернуться к партии»: recovery settles the
+    # owed reply with the return lead and does NOT re-echo the already-played player move.
+    with session_scope(session_factory) as session:
+        repo = GameRepository(session)
+        owed = repo.create_game(OWNER, PlayerColor.WHITE)
+        owed = repo.begin_engine_turn(owed.id, OWNER, owed.revision, "e2e4", "owed-token-1")
+        repo.record_request("shell", "conversation", "12", context(12).fingerprint, OWNER, owed.id)
+    recovered = await conversation.handle(OWNER, "вернуться к партии", context(12), ConversationState())
+    assert recovered.state.game_id == owed.id
+    assert recovered.speech.text.startswith("Возвращаемся к партии.")
+    assert "Ваш ход:" not in recovered.speech.text
+
+
+async def test_hide_and_show_board_preference_toggles_screen_cards_in_game_and_puzzle(
+    session_factory: sessionmaker[Session],
+    offline_settings: Settings,
+) -> None:
+    conversation = subject(session_factory, offline_settings)
+
+    started = await conversation.handle(OWNER, "новая игра белыми", context(1, new=True))
+    hidden = await conversation.handle(OWNER, "скрой доску", context(2), started.state)
+    assert "показывать не буду" in hidden.speech.text
+    assert hidden.card is None
+    assert hidden.preferences is not None and hidden.preferences.show_board is False
+
+    # Position queries and screen-bigger requests respect hidden board.
+    pos = await conversation.handle(OWNER, "какая позиция", context(3), hidden.state)
+    assert pos.card is None
+    bigger = await conversation.handle(OWNER, "покажи доску на весь экран", context(4), pos.state)
+    assert bigger.card is None
+    assert "Доска на экране сейчас скрыта" in bigger.speech.text
+
+    # Puzzles also suppress their board card while hidden and advertise recovery on «не вижу доску».
+    puzzle = await conversation.handle(OWNER, "дай задачу", context(5), bigger.state)
+    assert puzzle.card is None
+    puzzle_bigger = await conversation.handle(OWNER, "не вижу доску", context(6), puzzle.state)
+    assert puzzle_bigger.card is None
+    assert "Доска на экране сейчас скрыта" in puzzle_bigger.speech.text
+    shown_in_puzzle = await conversation.handle(OWNER, "верни доску", context(7), puzzle_bigger.state)
+    assert "Буду показывать доску" in shown_in_puzzle.speech.text
+    assert shown_in_puzzle.card is not None
+    assert shown_in_puzzle.preferences is not None and shown_in_puzzle.preferences.show_board is True

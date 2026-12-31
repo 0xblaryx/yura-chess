@@ -109,6 +109,7 @@ def test_review_storage_failure_preserves_the_escaped_draft(
     assert response.status_code == 503
     assert response.headers["cache-control"] == "no-store"
     assert 'role="alert"' in response.text
+    assert 'aria-invalid="true"' not in response.text
     assert 'name="rating"' not in response.text
     assert "</textarea><b>" not in response.text
     assert "&lt;/textarea&gt;&lt;b&gt;Отзыв&lt;/b&gt;" in response.text
@@ -116,8 +117,12 @@ def test_review_storage_failure_preserves_the_escaped_draft(
 
 def test_invalid_review_redisplays_draft_only_in_post_response(offline_settings: Settings) -> None:
     client = TestClient(create_app(offline_settings))
-    response = client.post("/reviews/submit", data={"rating": "bad", "message": "Черновик"})
+    rating_error = client.post("/reviews/submit", data={"rating": "bad", "message": "Черновик"})
+    blank_message = client.post("/reviews/submit", data={"message": "   "})
 
-    assert response.status_code == 422
-    assert "Черновик" in response.text
+    assert rating_error.status_code == 422
+    assert "Черновик" in rating_error.text
+    assert 'aria-invalid="true"' not in rating_error.text
+    assert blank_message.status_code == 422
+    assert 'aria-invalid="true"' in blank_message.text
     assert "Черновик" not in client.get("/reviews").text

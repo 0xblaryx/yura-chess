@@ -90,17 +90,27 @@ def test_daily_challenge_is_discoverable_alongside_ordinary_mate_in_one() -> Non
 
 
 def test_daily_help_penalty_is_clear_on_both_puzzle_and_command_pages() -> None:
-    for html in (website.PUZZLES_PAGE_HTML, website.COMMANDS_PAGE_HTML):
-        assert "Ошибки и повтор позиции не влияют на серию" in html
-        assert "Перед первой подсказкой или показом решения Алиса переспросит" in html
-        assert "Следующие подсказки Алиса даёт сразу" in html
-        assert "На тренировке подтверждение не нужно" in html
-        assert "<code>«следующая задача»</code> открывает тренировку" in html
-        assert "<code>«вернуться к партии»</code>, затем <code>«продолжить»</code>" in html
-        assert "«Нет» — решаете дальше сами" in html
-        assert "«Да» — серия прервётся" in html
-        assert "День уже не засчитается, даже если начать заново" in html
-        assert "попросите подсказку, серия прервётся" not in html
+    puzzles = website.PUZZLES_PAGE_HTML
+    assert "Ошибки и повтор позиции не влияют на серию" in puzzles
+    assert "Перед первой подсказкой или показом решения Алиса переспросит" in puzzles
+    assert "Следующие подсказки Алиса даёт сразу" in puzzles
+    assert "На тренировке подтверждение не нужно" in puzzles
+    assert "<code>«следующая задача»</code> открывает тренировку" in puzzles
+    assert "<code>«вернуться к партии»</code>" in puzzles
+    assert "«Нет» — решаете дальше сами" in puzzles
+    assert "«Да» — серия прервётся" in puzzles
+    assert "День уже не засчитается, даже если начать заново" in puzzles
+    assert "попросите подсказку, серия прервётся" not in puzzles
+
+    commands = website.COMMANDS_PAGE_HTML
+    assert "Ошибки и повтор позиции не влияют на серию" in commands
+    assert 'href="/puzzles#daily"' in commands
+    assert "<code>«следующая задача»</code> — открывает тренировку" in commands
+    assert "<code>«вернуться к партии»</code>" in commands
+    assert "затем <code>«продолжить»</code>" not in puzzles
+    assert "затем <code>«продолжить»</code>" not in commands
+    assert "<code>«скрой доску»</code>" in commands
+    assert "<code>«верни доску»</code>" in commands
 
 
 def test_puzzles_page_states_the_catalogue_size() -> None:
@@ -215,3 +225,26 @@ def test_daily_details_have_progressive_disclosure_transition_and_reduced_motion
     assert ".daily details { interpolate-size: allow-keywords; }" in website.PUZZLES_PAGE_HTML
     assert ".daily details::details-content {" in website.PUZZLES_PAGE_HTML
     assert ".daily details::details-content { transition: none; }" in website.PUZZLES_PAGE_HTML
+
+
+def test_reviews_form_links_error_notice_and_marks_textarea_invalid_only_for_field_errors() -> None:
+    storage_error = website.render_reviews_page(message="черновик", error="Не удалось сохранить отзыв.")
+    field_error = website.render_reviews_page(
+        message="", error="Введите текст отзыва длиной до 1000 символов.", message_invalid=True
+    )
+
+    assert 'aria-describedby="review-form-notice review-message-hint"' in storage_error
+    assert 'aria-invalid="true"' not in storage_error
+    assert 'aria-describedby="review-form-notice review-message-hint"' in field_error
+    assert 'aria-invalid="true"' in field_error
+
+
+def test_voice_guides_preserve_truth_invariants_for_pgn_hints_and_pauses() -> None:
+    assert "<code>«продиктуй партию»</code>" in website.COACH_PAGE_HTML
+    assert "<code>«продиктуй партию»</code>" in website.COMMANDS_PAGE_HTML
+    assert "за четыре шага" in website.COACH_PAGE_HTML
+    assert "участок доски" not in website.COACH_PAGE_HTML
+    assert "за счёт чего он возник" not in website.COACH_PAGE_HTML
+    assert "скорость речи Алисы при этом не меняется" in " ".join(website.ACCESSIBILITY_PAGE_HTML.split())
+    assert "скорость речи Алисы не меняется" in " ".join(website.COMMANDS_PAGE_HTML.split())
+    assert ".stats-summary-link:hover" in website.SITE_CSS

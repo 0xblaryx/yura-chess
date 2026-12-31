@@ -23,8 +23,12 @@ RATINGS = {"1", "2", "3", "4", "5"}
 SUBMITTED_PAGE_HTML = render_reviews_page(submitted=True)
 
 
-def _review_error(code: int, error: str, *, message: str = "") -> HTMLResponse:
-    return HTMLResponse(render_reviews_page(message=message, error=error), status_code=code, headers=REVIEW_HEADERS)
+def _review_error(code: int, error: str, *, message: str = "", message_invalid: bool = False) -> HTMLResponse:
+    return HTMLResponse(
+        render_reviews_page(message=message, error=error, message_invalid=message_invalid),
+        status_code=code,
+        headers=REVIEW_HEADERS,
+    )
 
 
 @router.api_route(REVIEW_SUBMITTED_PATH, methods=["GET", "HEAD"])
@@ -47,7 +51,7 @@ async def submit_website_review(request: Request) -> Response:
     body = bytearray()
     async for chunk in request.stream():
         if len(body) + len(chunk) > MAX_REVIEW_BODY_BYTES:
-            return _review_error(413, f"Сократите отзыв до {REVIEW_MESSAGE_MAX_LENGTH} символов.")
+            return _review_error(413, f"Сократите отзыв до {REVIEW_MESSAGE_MAX_LENGTH} символов.", message_invalid=True)
         body.extend(chunk)
 
     try:
@@ -69,6 +73,7 @@ async def submit_website_review(request: Request) -> Response:
             422,
             f"Введите текст отзыва длиной до {REVIEW_MESSAGE_MAX_LENGTH} символов.",
             message=message.replace("\x00", ""),
+            message_invalid=True,
         )
 
     def save() -> None:
