@@ -213,7 +213,7 @@ def test_personal_stats_and_daily_streak_have_one_example_each() -> None:
 
 
 def test_visible_headings_bind_russian_prepositions_without_altering_metadata() -> None:
-    assert "<h1>Как играть в&nbsp;шахматы с&nbsp;Алисой голосом</h1>" in website.HOW_TO_PLAY_PAGE_HTML
+    assert "<h1>Как играть в&nbsp;шахматы с&nbsp;Алисой</h1>" in website.HOW_TO_PLAY_PAGE_HTML
     assert "<h2>За&nbsp;доской снова и снова</h2>" in website.STORY_PAGE_HTML
     assert "<h1>Оставить отзыв о&nbsp;«Шахматах с&nbsp;Юрой»</h1>" in website.REVIEWS_PAGE_HTML
     for html in (website.LANDING_PAGE_HTML, website.HOW_TO_PLAY_PAGE_HTML, website.COMMANDS_PAGE_HTML):
