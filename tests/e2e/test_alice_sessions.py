@@ -31,6 +31,7 @@ MUTATIONS = (
     "включи тренера",
     "дай подсказку",
     "конь ж один эф три",
+    "отмени ход",
     "говори кратко",
     "уровень двенадцать",
     "дай задачу",
@@ -365,10 +366,11 @@ async def test_parallel_dialogues_stay_consistent_under_a_busy_engine(
     assert games_count(database_engine) == len(dialogues)
     for dialogue in dialogues:
         moves = stored_moves(database_engine, dialogue.user_state["game_id"])
+        assert len(moves) == 2
         assert moves[0] == "e2e4"
         board = chess.Board()
         for move in moves:
-            board.push(chess.Move.from_uci(move))
+            board.push_uci(move)
 
 
 @pytest.mark.parametrize("command", ["Задача на мат в один ход", "Задача дня"])
