@@ -370,6 +370,7 @@ def test_mate_statement_checks_the_position_without_changing_it() -> None:
     stalemate = chess.Board("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1")
     positions = {
         "шах и мат": (mate, "Да, на доске мат."),
+        "есть ли шах и мат": (checked, "Мата нет. Сейчас шах."),
         "мат": (checked, "Мата нет. Сейчас шах."),
         "на доске мат": (stalemate, "Мата нет. На доске пат."),
         "я спрашиваю на доске мат": (chess.Board(), "Сейчас мата нет."),
@@ -382,44 +383,89 @@ def test_mate_statement_checks_the_position_without_changing_it() -> None:
         assert answer.speech.text == expected
         assert board.fen() == before
 
+    assert answer_position_query("есть ли шах и мат", mate).speech.text == "Да, на доске мат."
+    assert answer_position_query("есть ли шах и мат", stalemate).speech.text == "Мата нет. На доске пат."
+    assert answer_position_query("есть ли шах и мат", chess.Board()).speech.text == "Сейчас мата нет."
+
 
 def test_last_move_turn_and_check_can_be_asked_by_voice() -> None:
     board = chess.Board()
     no_move = answer_position_query("какой последний ход", board)
     board.push_uci("e2e4")
     last_move = answer_position_query("какой был последний ход", board)
+    code_repeat = answer_position_query("повтори код", board)
     turn = answer_position_query("чей ход", board)
+    turn_now = answer_position_query("чей сейчас ход", board)
     no_check = answer_position_query("есть ли шах сейчас", board)
     checked = chess.Board("4k3/8/8/8/8/8/4R3/4K3 b - - 0 1")
     check = answer_position_query("кто под шахом", checked)
+    mate = chess.Board("7k/6Q1/6K1/8/8/8/8/8 b - - 0 1")
 
     assert no_move.query is PositionQuery.LAST_MOVE
     assert no_move.speech.text == "Ходов еще не было."
     assert last_move.speech.text == "Последний ход: пешка e2 e4."
+    assert code_repeat.speech.text == "Последний ход: пешка e2 e4."
     assert turn.speech.text == "Сейчас ход черных."
+    assert turn_now.speech.text == "Сейчас ход черных."
     assert no_check.speech.text == "Сейчас шаха нет."
     assert check.speech.text == "Шах черному королю."
+    for remark in ("шах", "тебе шах", "у тебя шах", "мне шах", "вам шах"):
+        assert answer_position_query(remark, board).speech.text == "Сейчас шаха нет.", remark
+        assert answer_position_query(remark, checked).speech.text == "Шах черному королю.", remark
+        assert answer_position_query(remark, mate).speech.text == "Шах и мат черному королю.", remark
 
 
-def test_opponent_move_query_answers_last_opponent_move_and_current_turn() -> None:
+@pytest.mark.parametrize(
+    "utterance",
+    [
+        "какой твой ход",
+        "какой был твой ход",
+        "алиса какой был твой ход",
+        "ну юра какой твой последний ход",
+        "какой ваш ход",
+        "алиса как ты сходила",
+        "как ты сходил",
+        "еще раз какой твой ход",
+        "какой ты ход сейчас сделала",
+        "еще раз повтори свой код",
+        "свой ход повтори",
+        "какой твой код",
+        "повтори свой код",
+    ],
+)
+def test_opponent_move_query_answers_last_opponent_move_and_current_turn(utterance: str) -> None:
     board = chess.Board()
     for move in ("e2e4", "e7e5", "g1f3"):
         board.push_uci(move)
 
-    answer = answer_position_query("какой твой ход", board, player=chess.WHITE)
+    answer = answer_position_query(utterance, board, player=chess.WHITE)
 
     assert answer.query is PositionQuery.LAST_MOVE
     assert answer.speech.text == "Последний ход Юры: пешка e7 e5. Сейчас ход черных."
     assert board.fen() == "rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2"
 
 
+def test_first_person_move_query_reads_the_players_own_last_move() -> None:
+    board = chess.Board()
+    for move in ("e2e4", "e7e5"):
+        board.push_uci(move)
+
+    white = answer_position_query("как я сходил", board, player=chess.WHITE)
+    black = answer_position_query("как я сходил", board, player=chess.BLACK)
+
+    assert white.query is PositionQuery.HISTORY
+    assert "пешка e2 e4" in white.speech.text
+    assert black.query is PositionQuery.HISTORY
+    assert "пешка e7 e5" in black.speech.text
+
+
 def test_opponent_move_query_handles_no_opponent_move_without_clarifying() -> None:
     board = chess.Board()
 
-    answer = answer_position_query("какой твой ход", board, player=chess.WHITE)
-
-    assert answer.query is PositionQuery.LAST_MOVE
-    assert answer.speech.text == "Юра еще не ходил. Сейчас ход белых."
+    for utterance in ("какой твой ход", "какой был твой ход", "как ты сходила", "повтори свой код"):
+        answer = answer_position_query(utterance, board, player=chess.WHITE)
+        assert answer.query is PositionQuery.LAST_MOVE
+        assert answer.speech.text == "Юра еще не ходил. Сейчас ход белых."
 
 
 def test_opponent_move_query_uses_the_other_side_when_player_is_black() -> None:
@@ -427,34 +473,34 @@ def test_opponent_move_query_uses_the_other_side_when_player_is_black() -> None:
     for move in ("e2e4", "e7e5"):
         board.push_uci(move)
 
-    answer = answer_position_query("какой у тебя ход", board, player=chess.BLACK)
-
-    assert answer.speech.text == "Последний ход Юры: пешка e2 e4. Сейчас ход белых."
+    for utterance in ("какой у тебя ход", "какой был твой ход", "как ты сходила"):
+        answer = answer_position_query(utterance, board, player=chess.BLACK)
+        assert answer.speech.text == "Последний ход Юры: пешка e2 e4. Сейчас ход белых."
 
 
 def test_opponent_move_query_does_not_announce_a_turn_after_the_game_finished() -> None:
     board = chess.Board()
     board.push_uci("e2e4")
 
-    answer = answer_position_query("какой твой ход", board, player=chess.WHITE, finished=True)
-
-    assert answer.speech.text == "Юра еще не ходил. Партия завершена."
+    for utterance in ("какой твой ход", "какой был твой ход"):
+        answer = answer_position_query(utterance, board, player=chess.WHITE, finished=True)
+        assert answer.speech.text == "Юра еще не ходил. Партия завершена."
 
 
 def test_opponent_move_query_reports_a_pending_engine_turn_without_claiming_it_is_ready() -> None:
     board = chess.Board()
 
-    answer = answer_position_query("какой твой ход", board, player=chess.WHITE, engine_pending=True)
-
-    assert answer.speech.text == "Юра еще не ходил. Юра готовит ход. Скажите «продолжаем»."
+    for utterance in ("какой твой ход", "какой был твой ход"):
+        answer = answer_position_query(utterance, board, player=chess.WHITE, engine_pending=True)
+        assert answer.speech.text == "Юра еще не ходил. Юра готовит ход. Скажите «продолжаем»."
 
 
 def test_opponent_move_query_does_not_name_a_puzzle_side_yura() -> None:
     board = chess.Board()
 
-    answer = answer_position_query("какой твой ход", board, player=chess.WHITE, opponent_name=None)
-
-    assert answer.speech.text == "Ходов еще не было. Сейчас ход белых."
+    for utterance in ("какой твой ход", "какой был твой ход"):
+        answer = answer_position_query(utterance, board, player=chess.WHITE, opponent_name=None)
+        assert answer.speech.text == "Ходов еще не было. Сейчас ход белых."
 
 
 def test_previous_moves_can_be_selected_by_distance_and_colour() -> None:

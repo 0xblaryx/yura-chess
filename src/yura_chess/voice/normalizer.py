@@ -280,6 +280,37 @@ _WORD = re.compile(r"[а-я]+|[a-z]+|[0-9]+")
 # and «мне 65 лет» stay the numbers they are.
 _GLUED_RANKS = re.compile(r"^[1-8]{2}$")
 
+VOCATIVES = frozenset({"алиса", "алис", "юра", "юрий", "юр"})
+# Words that only ever open an address: «ну юра, твой ход».
+_ADDRESS_FILLERS = frozenset({"ну", "а", "все", "ладно", "эй"})
+
+
+def strip_vocative_once(words: tuple[str, ...]) -> str | None:
+    """Return `words` with one leading/trailing address removed, or `None` if none was said.
+
+    A filler is dropped only when a name follows it: «ну юра, твой ход» is
+    addressed, «ну хватит» is not.
+    """
+    opening = 0
+    while opening < len(words) and words[opening] in _ADDRESS_FILLERS:
+        opening += 1
+    named = opening < len(words) and words[opening] in VOCATIVES
+    trimmed = words[opening + 1 :] if named else words
+    if trimmed and trimmed[-1] in VOCATIVES:
+        trimmed, named = trimmed[:-1], True
+    return " ".join(trimmed) if named and trimmed else None
+
+
+def strip_vocatives(text: str) -> str:
+    """Strip repeated leading/trailing vocatives using the canonical address grammar."""
+    stripped = text
+    for _ in range(len(VOCATIVES)):
+        shorter = strip_vocative_once(tuple(stripped.split()))
+        if shorter is None:
+            break
+        stripped = shorter
+    return stripped
+
 
 def normalize(text: str) -> Normalized:
     """Reduce an utterance to lowercase words and a move signature."""

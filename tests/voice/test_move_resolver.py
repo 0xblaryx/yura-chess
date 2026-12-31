@@ -741,9 +741,13 @@ def test_compound_confirmation_stays_explicit_and_does_not_capture_another_reque
 
 
 def test_repeated_yes_confirms_even_resignation() -> None:
-    assert confirmation_answer("да да", CommandKind.RESIGN) is True
-    assert confirmation_answer("да да", CommandKind.NEW_GAME) is True
-    assert confirmation_answer("да да") is True
+    for utterance in ("да да", "да да да", "алиса да", "алис да", "юра да", "да алиса", "да да алиса"):
+        assert confirmation_answer(utterance, CommandKind.RESIGN) is True, utterance
+        assert confirmation_answer(utterance, CommandKind.NEW_GAME) is True, utterance
+        assert confirmation_answer(utterance) is True, utterance
+    assert confirmation_answer("алиса", CommandKind.NEW_GAME) is None
+    assert confirmation_answer("алиса давай", CommandKind.NEW_GAME) is True
+    assert confirmation_answer("алиса давай", CommandKind.RESIGN) is None
 
 
 @pytest.mark.parametrize(
@@ -780,7 +784,10 @@ def test_friendly_answers_confirm_safe_pending_actions_but_not_resignation(utter
     assert confirmation_answer(utterance, CommandKind.RESIGN) is None
 
 
-@pytest.mark.parametrize("utterance", ["нет", "не надо", "давай не будем", "отмена"])
+@pytest.mark.parametrize(
+    "utterance",
+    ["нет", "не надо", "давай не будем", "отмена", "алиса нет", "нет алиса", "нет юрий"],
+)
 def test_natural_negative_answers_cancel_any_pending_action(utterance: str) -> None:
     assert confirmation_answer(utterance, CommandKind.CONTINUE) is False
 
@@ -3025,9 +3032,88 @@ def test_bare_and_coordinate_en_passant_resolution_and_diagnostics() -> None:
         ("режим задач", CommandKind.PUZZLE),
         ("давай начнем партию", CommandKind.START),
         ("давай еще в шахматы", CommandKind.START),
+        # Opponent last-move queries (past tense, polite, сходил/сходила, leading еще раз).
+        ("алиса какой был твой ход", CommandKind.POSITION_QUERY),
+        ("какой был твой ход", CommandKind.POSITION_QUERY),
+        ("какой ваш ход", CommandKind.POSITION_QUERY),
+        ("какой ваш ход повторите", CommandKind.POSITION_QUERY),
+        ("а повтори свой ход", CommandKind.POSITION_QUERY),
+        ("алиса как ты сходила", CommandKind.POSITION_QUERY),
+        ("как ты сходил", CommandKind.POSITION_QUERY),
+        ("как как ты сходила", CommandKind.POSITION_QUERY),
+        ("повтори как ты сходила", CommandKind.POSITION_QUERY),
+        ("алиса как ты еще раз походила", CommandKind.POSITION_QUERY),
+        ("как ты еще раз походил юра", CommandKind.POSITION_QUERY),
+        ("еще раз какой твой ход", CommandKind.POSITION_QUERY),
+        ("какой еще раз у тебя ход", CommandKind.POSITION_QUERY),
+        ("а какой твой ход был", CommandKind.POSITION_QUERY),
+        ("какой у тебя был ход", CommandKind.POSITION_QUERY),
+        ("еще раз какой у тебя ход был", CommandKind.POSITION_QUERY),
+        ("какой был последний твой ход", CommandKind.POSITION_QUERY),
+        ("алис какой предыдущий твой ход был", CommandKind.POSITION_QUERY),
+        ("можешь повторить свой ход еще раз", CommandKind.POSITION_QUERY),
+        ("можешь повторить свой ход пожалуйста", CommandKind.POSITION_QUERY),
+        ("какой был ход", CommandKind.POSITION_QUERY),
+        ("какой был сделан ход", CommandKind.POSITION_QUERY),
+        ("алиса какой был ход черных", CommandKind.POSITION_QUERY),
+        ("алиса а какой последний был ход", CommandKind.POSITION_QUERY),
+        ("какой ты ход сейчас сделала", CommandKind.POSITION_QUERY),
+        ("ход повтори", CommandKind.POSITION_QUERY),
+        ("как ты ходишь", CommandKind.UNKNOWN),
+        ("как вы ходите", CommandKind.UNKNOWN),
+        ("какой твой ход по счету", CommandKind.UNKNOWN),
+        # Narrow ASR «код» ↔ «ход» repeat queries and strict non-collisions.
+        ("повтори код", CommandKind.POSITION_QUERY),
+        ("повтори еще раз код", CommandKind.POSITION_QUERY),
+        ("алиса повтори код", CommandKind.POSITION_QUERY),
+        ("повтори последний код", CommandKind.POSITION_QUERY),
+        ("повтори предыдущий код", CommandKind.POSITION_QUERY),
+        ("алиса повтори свой код", CommandKind.POSITION_QUERY),
+        ("еще раз повтори код пожалуйста", CommandKind.POSITION_QUERY),
+        ("повтори еще раз твой код", CommandKind.POSITION_QUERY),
+        ("алиса назови свой код еще раз", CommandKind.POSITION_QUERY),
+        ("какой твой код", CommandKind.POSITION_QUERY),
+        ("какой последний код", CommandKind.POSITION_QUERY),
+        ("повтори код который ты сделала", CommandKind.POSITION_QUERY),
+        ("повтори код 1234", CommandKind.UNKNOWN),
+        ("повтори пин код", CommandKind.UNKNOWN),
+        ("алиса скажи еще раз код пин кода", CommandKind.UNKNOWN),
+        ("какой код дебюта", CommandKind.UNKNOWN),
+        ("скажи код", CommandKind.UNKNOWN),
+        ("назови код", CommandKind.UNKNOWN),
+        ("отмени код", CommandKind.UNKNOWN),
+        ("отменить код", CommandKind.UNKNOWN),
+        # Short check remarks and hygiene fixes.
+        ("шах", CommandKind.POSITION_QUERY),
+        ("тебе шах", CommandKind.POSITION_QUERY),
+        ("алиса тебе шах", CommandKind.POSITION_QUERY),
+        ("алиса так тебе шах", CommandKind.POSITION_QUERY),
+        ("у тебя шах", CommandKind.POSITION_QUERY),
+        ("мне шах", CommandKind.POSITION_QUERY),
+        ("вам шах", CommandKind.POSITION_QUERY),
+        ("отмена хода", CommandKind.UNDO),
+        ("отмена полного хода", CommandKind.UNDO),
+        ("отмена последнего хода", CommandKind.UNDO),
+        ("алиса отмена хода", CommandKind.UNDO),
+        ("отмена партии", CommandKind.UNKNOWN),
+        ("отмена хода невозможна", CommandKind.UNKNOWN),
+        ("отмена партии чей ход", CommandKind.POSITION_QUERY),
+        ("как работает отмена хода", CommandKind.UNKNOWN),
+        ("чей сейчас ход", CommandKind.POSITION_QUERY),
     ],
 )
 def test_real_transcript_command_aliases_and_non_collisions(utterance: str, expected_kind: CommandKind) -> None:
     routed = route(utterance, chess.Board())
 
     assert routed.kind is expected_kind, utterance
+
+
+def test_opponent_past_move_question_with_trailing_move_description_does_not_execute_a_capture() -> None:
+    board = chess.Board()
+    board.push_uci("e2e4")
+    board.push_uci("d7d5")
+
+    routed = route("как ты пошла, пешкой на дэ пять?", board)
+
+    assert routed.kind is CommandKind.POSITION_QUERY
+    assert routed.move is None

@@ -25,18 +25,27 @@ from yura_chess.domain.preferences import (
 from yura_chess.presentation import game_facts
 from yura_chess.presentation.help_speech import is_rules_request
 from yura_chess.presentation.position_speech import (
+    CHECK,
     HISTORY_AGO,
     LAST_MOVE,
     MATE_STATUS,
     MULTIPLE_MOVES,
     NUMBERED_MOVE,
+    OPPONENT_MOVE_QUERY,
     RANK_LINE,
     TURN,
     WHOLE_BOARD_ONLY,
 )
 from yura_chess.voice.illegal_move import Explanation, IllegalReason, explain, explain_named_opponent_piece
 from yura_chess.voice.move_resolver import promotion_choice, recognize, resolve
-from yura_chess.voice.normalizer import MAX_UTTERANCE_LENGTH, normalize, parse_promotion_answer
+from yura_chess.voice.normalizer import (
+    MAX_UTTERANCE_LENGTH,
+    VOCATIVES,
+    normalize,
+    parse_promotion_answer,
+    strip_vocative_once,
+    strip_vocatives,
+)
 from yura_chess.voice.types import MoveResolution, Normalized, RecognizedMove, ResolutionStatus, TokenKind
 
 DEFAULT_CONFIDENCE_THRESHOLD = 0.7
@@ -625,9 +634,6 @@ _LEVEL_SETTER_WORDS = frozenset(
 )
 # «уровень громкости» belongs to Alice, not to the chess engine.
 _LEVEL_NOT_CHESS = re.compile(r"\b(?:громкост|звук|сигнал|батаре|заряд|яркост|шум)\w*")
-_VOCATIVES = frozenset({"алиса", "алис", "юра", "юрий", "юр"})
-# Words that only ever open an address: «ну юра, твой ход».
-_ADDRESS_FILLERS = frozenset({"ну", "а", "все", "ладно", "эй"})
 _LEVEL_KINDS = frozenset({CommandKind.LEVEL, CommandKind.LEVEL_QUERY})
 _LEAVING_KINDS = frozenset({CommandKind.EXIT, CommandKind.EXIT_CONFIRM, CommandKind.PLATFORM})
 # «как выйти из партии победителем» asks how a game is won, not to be let out.
@@ -751,6 +757,9 @@ _CONTROL_PATTERNS: tuple[tuple[CommandKind, re.Pattern[str]], ...] = (
         CommandKind.UNDO,
         re.compile(
             r"\b(?:отмен(?:и|ить)|откат(?:и|ить)|верн(?:и|уть))\b(?: [а-я0-9]+){0,3} ход\w*\b|"
+            # Anchored noun form: «как работает отмена хода» and «отмена партии чей ход» must never undo.
+            r"^(?:(?:а |ну )?отмена (?:(?:последн\w*|предыдущ\w*|полн\w*|\d+|одного|двух|трех) )?"
+            r"(?:полн\w* )?ход(?:а|ов)?(?: пожалуйста)?)$|"
             # What ASR makes of «вернуть ход». Kept to the whole utterance: the
             # filler above would let «поверни доску чей ход» undo a move.
             r"^(?:по|вы)верн(?:и|уть) ход\w*$|"
@@ -859,8 +868,8 @@ _CONTROL_PATTERNS: tuple[tuple[CommandKind, re.Pattern[str]], ...] = (
             # «что стоит перед королем» asks a relation the board reader cannot answer.
             r"(?:кто|что) (?:стоит|находится) на\b|"
             rf"{NUMBERED_MOVE.pattern}|"
-            rf"{TURN.pattern}|есть ли шах|кто под шахом|шах сейчас|"
-            rf"{LAST_MOVE.pattern}|{MULTIPLE_MOVES.pattern}|{MATE_STATUS.pattern}|"
+            rf"{TURN.pattern}|{CHECK.pattern}|"
+            rf"{OPPONENT_MOVE_QUERY.pattern}|{LAST_MOVE.pattern}|{MULTIPLE_MOVES.pattern}|{MATE_STATUS.pattern}|"
             rf"{HISTORY_AGO.pattern}|повтори координат|"
             r"что (сделали|делали) (белые|черные)|назови еще раз (свой|последний) ход|"
             r"^(дальше|далее)$"
@@ -1356,7 +1365,7 @@ _REMATCH_HARDER = re.compile(r"сложнее|потруднее|усложни|
 _REMATCH_WHITE = re.compile(r"\bбел(ыми|ые)\b")
 _REMATCH_BLACK = re.compile(r"\bчерн(ыми|ые)\b")
 
-_AFFIRM_EXPLICIT = re.compile(r"^(?:да|да да|ага|верно|точно|правильно|подтверждаю|да подтверждаю)$")
+_AFFIRM_EXPLICIT = re.compile(r"^(?:да(?: да){0,2}|ага|верно|точно|правильно|подтверждаю|да подтверждаю)$")
 _AFFIRM_FRIENDLY = re.compile(r"^(?:угу|конечно|давай|да давай|да конечно)$")
 _AFFIRM_CONTINUE = re.compile(r"^(?:поехали|погнали|начали|начинаем|продолжать|продолжи партию)$")
 _DECLINE = re.compile(
@@ -1369,7 +1378,7 @@ def confirmation_answer(
     utterance: str, pending_kind: CommandKind | None = None, *, puzzle_help: bool = False
 ) -> bool | None:
     """Return a context-safe confirmation answer for the pending action."""
-    text = normalize(utterance).text
+    text = strip_vocatives(normalize(utterance).text)
     if _DECLINE.match(text) or (puzzle_help and _PUZZLE_HELP_DECLINED.fullmatch(text)):
         return False
     if _AFFIRM_EXPLICIT.match(text):
@@ -1397,13 +1406,13 @@ def route(
         return routed
     relayed = False
     addressed = routed.normalized.text
-    for _ in range(len(_VOCATIVES)):
+    for _ in range(len(VOCATIVES)):
         shorter = _RELAY_TO_YURA.match(addressed)
         if shorter is not None:
             relayed = True
             addressed = addressed[shorter.end() :]
             continue
-        without = _without_vocative(tuple(addressed.split()))
+        without = strip_vocative_once(tuple(addressed.split()))
         if without is None:
             break
         addressed = without
@@ -1592,23 +1601,6 @@ def _route_once(
 # Yura is asked to act as if he were a third person in the room. What follows the
 # request is the command; only when nothing follows is the question about him.
 _RELAY_TO_YURA = re.compile(r"(?:скажи|передай) юр[еы]\s+(?:то что\s+)?|спроси у юры\s+|пусть юра\s+")
-
-
-def _without_vocative(words: tuple[str, ...]) -> str | None:
-    """The utterance with the name it was addressed to removed, or `None` if no name was said.
-
-    «юра пока» and «твой ход юра» are the commands the skill already answers,
-    said to the player's opponent by name. A filler is dropped only when a name
-    follows it: «ну юра, твой ход» is addressed, «ну хватит» is not.
-    """
-    opening = 0
-    while opening < len(words) and words[opening] in _ADDRESS_FILLERS:
-        opening += 1
-    named = opening < len(words) and words[opening] in _VOCATIVES
-    trimmed = words[opening + 1 :] if named else words
-    if trimmed and trimmed[-1] in _VOCATIVES:
-        trimmed, named = trimmed[:-1], True
-    return " ".join(trimmed) if named and trimmed else None
 
 
 def parse_preference(text: str) -> PreferenceChange | None:

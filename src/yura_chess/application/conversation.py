@@ -100,7 +100,7 @@ MAX_SKILL_LEVEL = MAX_LEVEL
 REMATCH_LEVEL_STEP = 2
 STUCK_TURNS_BEFORE_EXAMPLE = 2
 _YOUR_TURN_NUDGE = "Ваш ход. Скажите, какой фигурой и куда пойти."
-_FIRST_TURN_NUDGED = frozenset({"давай", "ваш ход", "шах"})
+_FIRST_TURN_NUDGED = frozenset({"давай", "ваш ход"})
 
 _BLACK = re.compile(r"\bчерн")
 _PUZZLE_ANSWER_REQUEST = re.compile(
@@ -1291,9 +1291,15 @@ class ConversationService:
             fact = answer_game_fact(routed.addressed or utterance, board, game.player_color.to_chess())
             if fact is not None:
                 return ConversationReply(fact.speech, self._with_game(next_state, game))
+        first_turn = _is_first_turn(game, board, open_puzzle)
         if routed.kind is CommandKind.POSITION_QUERY:
+            query_text = routed.addressed or routed.normalized.text
+            # Bare «шах» before any player move (and not actually in check, e.g. in a training branch)
+            # stays first-turn small talk rather than a check query.
+            if query_text == "шах" and first_turn and not board.is_check():
+                return ConversationReply(Speech.of(_YOUR_TURN_NUDGE), self._with_game(next_state, game), stuck=True)
             answer = answer_position_query(
-                routed.addressed or utterance,
+                query_text,
                 board,
                 state.position_page,
                 game.player_color.to_chess(),
@@ -1345,12 +1351,6 @@ class ConversationService:
             reply = self._turn_reply(owner_key, result, next_state, preferences, echo_player_move=True)
             return self._with_training_warning(owner_key, reply)
 
-        first_turn = (
-            open_puzzle is None
-            and game.status is GameStatus.ACTIVE
-            and game.last_player_move_at is None
-            and not _engine_to_move(game, board)
-        )
         fallback_hint = _fallback_hint(game, board)
         if confirmation_answer(utterance) is not None:
             if first_turn:
@@ -1465,7 +1465,7 @@ class ConversationService:
                 return ConversationReply(fact.speech, state)
         if routed.kind is CommandKind.POSITION_QUERY:
             answer = answer_position_query(
-                routed.addressed or utterance,
+                routed.addressed or routed.normalized.text,
                 board,
                 prior.position_page,
                 board.turn,
@@ -1882,7 +1882,16 @@ class ConversationService:
         state: ConversationState,
         preferences: PlayerPreferences,
     ) -> ConversationReply:
-        replay_state = replace(state, last_heard=utterance.strip() or state.last_heard, position_page=0)
+        replay_state = replace(
+            state,
+            last_heard=utterance.strip() or state.last_heard,
+            pending_action=None,
+            position_page=0,
+            help=None,
+            reviewing=False,
+            review_question=None,
+            review_game_id=None,
+        )
         reply = self._turn_reply(owner_key, result, replay_state, preferences, echo_player_move=True)
         if _named_player_move(result) is not None:
             return reply
@@ -2143,6 +2152,15 @@ def _hint(preferences: PlayerPreferences, text: str) -> str:
 
 def _engine_to_move(game: GameState, board: chess.Board) -> bool:
     return game.pending_engine_turn is not None or board.turn != game.player_color.to_chess()
+
+
+def _is_first_turn(game: GameState, board: chess.Board, open_puzzle: OpenPuzzle | None) -> bool:
+    return (
+        open_puzzle is None
+        and game.status is GameStatus.ACTIVE
+        and game.last_player_move_at is None
+        and not _engine_to_move(game, board)
+    )
 
 
 def _routing_outcome(kind: CommandKind) -> str:

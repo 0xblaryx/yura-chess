@@ -37,7 +37,7 @@ from yura_chess.application.conversation import (
 from yura_chess.application.game_service import RequestContext
 from yura_chess.application.puzzle_service import PuzzleService
 from yura_chess.domain.analysis import MoveCandidate, PositionAnalysis, Score
-from yura_chess.domain.game import EngineSettings, GameState, GameStatus, PlayerColor
+from yura_chess.domain.game import EngineSettings, GameMode, GameState, GameStatus, PlayerColor
 from yura_chess.domain.preferences import BoardOrientation, DetailLevel, NotationStyle, PauseStyle
 from yura_chess.domain.results import GameEnd, GameOutcome, TurnResult, TurnStatus
 from yura_chess.presentation.board_image import position_hash
@@ -757,20 +757,34 @@ async def test_multi_undo_is_spoken_and_rewinds_complete_turns(
         assert GameRepository(session).load(game.id, OWNER).moves == ("e2e4", "e7e5")
 
 
+@pytest.mark.parametrize("utterance", ["да подтверждаю", "алиса да", "да да да"])
 async def test_confirmation_analytics_are_request_linked_and_not_reported_as_unmatched(
+    utterance: str,
     session_factory: sessionmaker[Session],
     offline_settings: Settings,
 ) -> None:
     conversation = subject(session_factory, offline_settings)
     started = await conversation.handle(OWNER, "", context(1))
     asked = await conversation.handle(OWNER, "новая игра", context(2), started.state)
-    await conversation.handle(OWNER, "да подтверждаю", context(3), asked.state)
+    confirm_request = context(3)
+    confirmed = await conversation.handle(OWNER, utterance, confirm_request, asked.state)
+    replayed = await conversation.handle(OWNER, utterance, confirm_request, asked.state)
     key = request_key("shell", "conversation", "3")
 
     with session_scope(session_factory) as session:
         usage = session.get(UsageRequestRow, key)
         transcript = session.scalars(select(AsrTranscriptRow).where(AsrTranscriptRow.request_key == key)).one()
+        old_game = GameRepository(session).load(started.state.game_id or "", OWNER)
+        new_game = GameRepository(session).load(confirmed.state.game_id or "", OWNER)
 
+    assert confirmed.state.pending_action is None
+    assert confirmed.state.game_id is not None
+    assert confirmed.state.game_id != started.state.game_id
+    assert old_game.status is GameStatus.RESIGNED
+    assert new_game.status is GameStatus.ACTIVE
+    assert replayed.state.game_id == confirmed.state.game_id
+    assert replayed.state.revision == confirmed.state.revision
+    assert replayed.state.pending_action is None
     assert usage is not None
     assert (usage.command_kind, usage.resolution_status, usage.routing_outcome) == (
         "confirmation",
@@ -778,6 +792,58 @@ async def test_confirmation_analytics_are_request_linked_and_not_reported_as_unm
         "confirmation",
     )
     assert transcript.outcome == "confirmation"
+
+
+async def test_vocative_decline_cancels_pending_action_and_records_confirmation(
+    session_factory: sessionmaker[Session],
+    offline_settings: Settings,
+) -> None:
+    conversation = subject(session_factory, offline_settings)
+    started = await conversation.handle(OWNER, "", context(1))
+    asked = await conversation.handle(OWNER, "новая игра", context(2), started.state)
+    declined = await conversation.handle(OWNER, "нет алиса", context(3), asked.state)
+    key = request_key("shell", "conversation", "3")
+
+    with session_scope(session_factory) as session:
+        usage = session.get(UsageRequestRow, key)
+
+    assert declined.state.pending_action is None
+    assert declined.state.game_id == started.state.game_id
+    assert declined.speech.text == "Хорошо, отменяю."
+    assert usage is not None
+    assert usage.routing_outcome == "confirmation"
+
+
+async def test_code_repeat_asr_confusion_reads_last_move_without_confirming_pending_action(
+    session_factory: sessionmaker[Session],
+    offline_settings: Settings,
+) -> None:
+    conversation = subject(session_factory, offline_settings)
+    no_game = await conversation.handle(OWNER, "повтори код", context(1))
+    assert no_game.speech.text == "Партии сейчас нет. Скажите «новая игра»."
+
+    started = await conversation.handle(OWNER, "", context(2))
+    empty_game = await conversation.handle(OWNER, "повтори код", context(3), started.state)
+    assert empty_game.speech.text == "Ходов еще не было."
+
+    moved = await conversation.handle(OWNER, "пешка е два е четыре", context(4), empty_game.state)
+    with session_scope(session_factory) as session:
+        before = GameRepository(session).load(moved.state.game_id or "", OWNER)
+    asked = await conversation.handle(OWNER, "сдаюсь", context(5), moved.state)
+    assert asked.state.pending_action is not None
+    assert asked.state.pending_action.kind is CommandKind.RESIGN
+
+    repeated = await conversation.handle(OWNER, "повтори еще раз код", context(6), asked.state)
+    retracted = await conversation.handle(OWNER, "покажи доску, точнее повтори код", context(7), repeated.state)
+
+    assert repeated.state.pending_action is None
+    assert repeated.speech.text.startswith("Последний ход:")
+    assert retracted.speech.text == repeated.speech.text
+    with session_scope(session_factory) as session:
+        after = GameRepository(session).load(moved.state.game_id or "", OWNER)
+    assert after.status is GameStatus.ACTIVE
+    assert after.moves == before.moves
+    assert after.revision == before.revision
 
 
 async def test_a_bare_yes_with_nothing_pending_says_so_and_leaves_the_game_alone(
@@ -3981,8 +4047,58 @@ async def test_a_bare_check_after_the_first_move_is_not_taken_for_small_talk(
     moved = await conversation.handle(OWNER, "пешка е два е четыре", context(2), started.state)
 
     reply = await conversation.handle(OWNER, "шах", context(3), moved.state)
+    remark = await conversation.handle(OWNER, "алиса тебе шах", context(4), reply.state)
 
-    assert reply.speech.text != "Ваш ход. Скажите, какой фигурой и куда пойти."
+    assert reply.speech.text == "Сейчас шаха нет."
+    assert remark.speech.text == "Сейчас шаха нет."
+
+
+async def test_short_check_remark_reports_real_check_without_mutating_the_game(
+    session_factory: sessionmaker[Session],
+    offline_settings: Settings,
+) -> None:
+    with session_scope(session_factory) as session:
+        repository = GameRepository(session)
+        game = repository.create_game(OWNER, PlayerColor.WHITE)
+        game = repository.append_moves(game.id, OWNER, game.revision, ("e2e4", "e7e5", "f2f4", "d8h4"))
+        # Training branch opened directly on a checked position (last_player_move_at is None).
+        branch = repository.create_game(
+            OWNER,
+            PlayerColor.WHITE,
+            initial_fen="rnb1kbnr/pppp1ppp/8/4p3/4PP1q/8/PPPP2PP/RNBQKBNR w KQkq - 1 3",
+            mode=GameMode.TRAINING,
+        )
+    conversation = subject(session_factory, offline_settings)
+
+    reply = await conversation.handle(OWNER, "мне шах", context(1), ConversationState(game.id, game.revision))
+    branch_reply = await conversation.handle(OWNER, "шах", context(2), ConversationState(branch.id, branch.revision))
+
+    assert reply.speech.text == "Шах белому королю."
+    assert reply.turn is None
+    assert branch_reply.speech.text == "Шах белому королю."
+    with session_scope(session_factory) as session:
+        assert GameRepository(session).load(game.id, OWNER).moves == ("e2e4", "e7e5", "f2f4", "d8h4")
+        assert GameRepository(session).load(branch.id, OWNER).moves == ()
+
+
+async def test_opponent_past_move_question_never_executes_a_capture_in_conversation(
+    session_factory: sessionmaker[Session],
+    offline_settings: Settings,
+) -> None:
+    with session_scope(session_factory) as session:
+        repository = GameRepository(session)
+        game = repository.create_game(OWNER, PlayerColor.WHITE)
+        game = repository.append_moves(game.id, OWNER, game.revision, ("e2e4", "d7d5"))
+    conversation = subject(session_factory, offline_settings)
+
+    reply = await conversation.handle(
+        OWNER, "как ты пошла, пешкой на дэ пять?", context(1), ConversationState(game.id, game.revision)
+    )
+
+    assert reply.turn is None
+    assert "d7 d5" in reply.speech.text
+    with session_scope(session_factory) as session:
+        assert GameRepository(session).load(game.id, OWNER).moves == ("e2e4", "d7d5")
 
 
 async def test_the_second_stuck_turn_names_the_side_and_a_legal_example_from_the_named_piece(

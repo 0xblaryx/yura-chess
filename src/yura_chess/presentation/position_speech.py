@@ -30,7 +30,7 @@ from yura_chess.presentation.move_speech import (
     spell_slowly,
 )
 from yura_chess.presentation.russian import plural_form
-from yura_chess.voice.normalizer import normalize
+from yura_chess.voice.normalizer import normalize, strip_vocatives
 from yura_chess.voice.types import Normalized, TokenKind
 
 # Two ranks per group: short enough to hold in the ear, and 8 ranks divide evenly.
@@ -72,36 +72,71 @@ WHOLE_BOARD_REQUEST = re.compile(
 # Anchored for the router: «ферзь через всю доску на a8» names a move, not a request.
 WHOLE_BOARD_ONLY = re.compile(rf"^(?:{WHOLE_BOARD_REQUEST.pattern})$")
 _SLOWLY = re.compile(r"медленн|по буквам|по слогам|повтори координат")
+# Narrow ASR confusion («ход» ↔ «код») allowed only inside anchored repeat/opponent-move patterns.
+_MOVE_OR_CODE = r"(?:ход|код)"
+_OPPONENT_POSSESSIVE = r"(?:твой|ваш|у тебя|у вас)"
+_MOVE_RECENCY = r"(?:последн\w*|предыдущ\w*|прошл\w*)"
+
 # Public like `RANK_LINE`: a phrase the router sends here but the reader misses reads the whole board.
+# Only the past-tense «как ты пошла …» / «какой ход ты сделал …» frames stay unanchored so
+# follow-up descriptions like «как ты пошла, пешкой на дэ пять?» never fall into move execution.
+OPPONENT_MOVE_QUERY = re.compile(
+    rf"^(?:(?:а |ну |так )?(?:еще раз )?какой "
+    rf"(?:(?:еще раз )?{_OPPONENT_POSSESSIVE}(?: был)?(?: {_MOVE_RECENCY})?|"
+    rf"был(?: {_MOVE_RECENCY})? {_OPPONENT_POSSESSIVE}|"
+    rf"{_MOVE_RECENCY} {_OPPONENT_POSSESSIVE}) "
+    rf"{_MOVE_OR_CODE}(?: был)?(?: {_MOVE_RECENCY})?(?: еще раз| пожалуйста| повтори(?:те)?)?)$|"
+    rf"^(?:(?:а |ну |ну ка )?(?:повтори(?:те|ть|т|л)?|напомни|назови|скажи(?:те)?)"
+    rf"(?: пожалуйста)?(?: еще раз)? "
+    rf"(?:(?:{_MOVE_RECENCY} )?(?:свой|твой|ваш) {_MOVE_OR_CODE}|"
+    rf"(?:свой|твой|ваш) {_MOVE_RECENCY} {_MOVE_OR_CODE}|"
+    rf"{_MOVE_OR_CODE} (?:свой|твой|ваш))"
+    rf"(?: (?:пожалуйста|еще раз))?)$|"
+    r"^еще раз (?:повтори(?:те)?|напомни|назови|скажи(?:те)?) "
+    r"(?:(?:последн\w*|предыдущ\w*|прошл\w*|недавн(?:ий|его)) )?(?:свой|твой|ваш) ход(?: пожалуйста)?$|"
+    rf"^еще раз повтори(?:те)? (?:{_MOVE_RECENCY} )?(?:свой|твой|ваш) код(?: пожалуйста)?$|"
+    r"\bкак (?:ты |(?:вы )+)(?:(?:еще раз|сейчас) )?(?:походил\w*|сходил\w*|пошел|пошла|пошли)\b|"
+    r"^(?:(?:а |ну |повтори |напомни )?(?:как )?как (?:ты |(?:вы )+)(?:(?:еще раз|сейчас) )?ходил\w*)$|"
+    r"\bкакой (?:ты )?ход (?:последний )?(?:ты )?(?:только что |сейчас )?(?:сделал|сыграл|говорил|сказал)а?\b|"
+    rf"^(?:(?:а |ну )?(?:можешь|можете) повторить (?:(?:{_MOVE_RECENCY} )?(?:свой|твой|ваш)|"
+    rf"(?:свой|твой|ваш) {_MOVE_RECENCY}) {_MOVE_OR_CODE}"
+    rf"(?: (?:пожалуйста|еще раз))?)$|"
+    rf"^повтори {_MOVE_OR_CODE} который (?:был (?:твой|ваш)|(?:ты|вы) сдела(?:л|ла|ли))$|"
+    rf"^свой {_MOVE_OR_CODE} повтори$|"
+    rf"^(?:твой|ваш) последн(?:ий|его) {_MOVE_OR_CODE}$|"
+    r"\bтвой последний ход\b"
+)
+_PLAYER_MOVE_QUERY = re.compile(r"\bкак я (?:походил\w*|сходил\w*|пошел|пошла|пошли)\b")
 LAST_MOVE = re.compile(
     r"последн(ий|его) ход|(?:прошл\w*|предыдущ\w*) ход|недавн(?:ий|его) ход\b|"
-    r"как (ты|я) (походил\w*|пошел|пошла|пошли)|"
-    r"как (?:вы )+(?:походил\w*|сходил\w*)|как (?:походил\w*|сходил\w*) (?:белые|черные)|"
-    r"какой (?:ты )?ход (?:последний )?(?:ты )?(?:только что )?(?:сделал|сыграл|говорил|сказал)а?\b|"
-    r"^(?:а |ну |то )?какой ход$|"
+    rf"{_PLAYER_MOVE_QUERY.pattern}|"
+    r"как (?:походил\w*|сходил\w*) (?:белые|черные)|"
+    r"^(?:а |ну |то )?какой (?:был )?(?:(?:последний|предыдущий|прошлый) )?(?:был )?(?:сделан )?ход"
+    r"(?: (?:белых|черных))?$|"
+    r"^(?:а |ну )?какой (?:последний|предыдущий|прошлый) код$|"
     r"какой твой ход был последн\w*|"
-    r"^(?:(?:ну )?ка )?(?:повтори(?:те|ть|т|л)?|напомни|назови|скажи(?:те)?)"
+    r"^(?:(?:а |ну |ну ка )?повтори(?:те|ть|т|л)?)"
     r"(?: пожалуйста)?(?: еще раз)? "
-    r"(?:(?:последн\w*|предыдущ\w*|недавн(?:ий|его)|свой|твой|ваш) )?ход"
+    rf"(?:(?:последн\w*|предыдущ\w*|недавн(?:ий|его)|свой|твой|ваш) )?{_MOVE_OR_CODE}"
+    r"(?: (?:последн\w*|предыдущ\w*|пожалуйста|еще раз|свой|твой|ваш))?$|"
+    r"^(?:(?:а |ну |ну ка )?(?:напомни|назови|скажи(?:те)?))"
+    r"(?: пожалуйста)?(?: еще раз)? "
+    r"(?:(?:последн\w*|предыдущ\w*|недавн(?:ий|его)|свой|твой|ваш) ход|"
+    r"(?:последн\w*|предыдущ\w*|прошл\w*|свой|твой|ваш) код|ход)"
     r"(?: (?:последн\w*|предыдущ\w*|пожалуйста|еще раз|свой|твой|ваш))?$|"
     r"^еще раз (?:повтори(?:те)?|напомни|назови|скажи(?:те)?) "
     r"(?:(?:последн\w*|предыдущ\w*|недавн(?:ий|его)|свой|твой|ваш) )?ход(?: пожалуйста)?$|"
-    r"^(?:можешь|можете) повторить (?:последн\w*|предыдущ\w*|недавн(?:ий|его)|свой|твой|ваш) ход$|"
-    r"^повтори (?:последн\w*|предыдущ\w*) (?:свой|твой|ваш) ход$|"
-    r"^повтори ход который был (?:твой|ваш)$|"
-    r"^повтори ход который (?:ты|вы) сдела(?:л|ла|ли)$|"
-    r"^свой ход повтори$|"
-    r"^какой (?:у тебя|твой) ход(?: еще раз)?$|"
+    r"^еще раз повтори(?:те)? (?:(?:последн\w*|предыдущ\w*|прошл\w*|свой|твой|ваш) )?код(?: пожалуйста)?$|"
+    rf"^(?:можешь|можете) повторить (?:последн\w*|предыдущ\w*|недавн(?:ий|его)|свой|твой|ваш) {_MOVE_OR_CODE}"
+    r"(?: (?:пожалуйста|еще раз))?$|"
+    rf"^повтори (?:последн\w*|предыдущ\w*) (?:свой|твой|ваш) {_MOVE_OR_CODE}$|"
+    r"^(?:свой )?ход повтори$|"
     r"^(?:ну ка )?(?:повтори(?:ть|т|л)?|напомни|назови)(?: еще раз)? (?:свой ход|ход свой|ход)$|"
     r"(?:повтори|напомни|назови)(?: еще раз)? (?:последний свой|предыдущий свой|предыдущий) ход|"
     r"^еще раз назови ход$|твой последний ход"
 )
 MULTIPLE_MOVES = re.compile(r"^(?:повтори(?:ть|т|л)?|напомни|назови)(?: еще раз)? (?:последние |предыдущие )?ходы$")
-_OPPONENT_MOVE_QUERY = re.compile(
-    r"^какой (?:у тебя|твой) ход(?: еще раз)?$|"
-    r"^(?:(?:ну )?ка )?(?:повтори(?:те|ть|т|л)?|напомни|назови|скажи(?:те)?)"
-    r"(?: пожалуйста)?(?: еще раз)? ход (?:свой|твой|ваш)(?: пожалуйста)?$"
-)
+_OPPONENT_MOVE_QUERY = OPPONENT_MOVE_QUERY
 MATE_STATUS = re.compile(r"^(?:(?:я )?спрашиваю )?(?:(?:есть ли|на доске) )?(?:шах и )?мат(?: сейчас)?$")
 _NUMBER_WORDS = {
     "один": 1,
@@ -253,9 +288,13 @@ RANK_LINE = re.compile(
 )
 _MOVES = ("ход", "хода", "ходов")
 _FULL_MOVES = ("полный ход", "полных хода", "полных ходов")
-TURN = re.compile(r"чей ход|кто ходит|кто сейчас ходит|кому ходить|моя очередь|у кого (?:сейчас )?ход")
+TURN = re.compile(r"чей (?:сейчас )?ход|кто (?:сейчас )?ходит|кому ходить|моя очередь|у кого (?:сейчас )?ход")
 _TURN = TURN
-_CHECK = re.compile(r"есть ли шах|кто под шахом|шах сейчас")
+CHECK = re.compile(
+    r"есть ли шах|кто под шахом|шах сейчас|"
+    r"^(?:(?:(?:а |ну |так )?(?:тебе|вам|у тебя|у вас|мне) )?шах)$"
+)
+_CHECK = CHECK
 
 _CONTINUATION = " Скажите «дальше», чтобы продолжить."
 
@@ -324,26 +363,27 @@ def answer_position_query(
             else describe_numbered_move(board, index, colour)
         )
         return PositionAnswer(PositionQuery.NUMBERED_MOVE, speech)
-    if _OPPONENT_MOVE_QUERY.fullmatch(normalized.text):
+    stripped = strip_vocatives(normalized.text)
+    if _OPPONENT_MOVE_QUERY.search(stripped):
         return _answer_opponent_move_and_turn(board, player, finished, engine_pending, opponent_name)
+    if _PLAYER_MOVE_QUERY.search(stripped):
+        if player is not None:
+            return PositionAnswer(PositionQuery.HISTORY, describe_historical_move(board, 1, player))
+        return PositionAnswer(PositionQuery.LAST_MOVE, describe_last_move(board))
     if MULTIPLE_MOVES.search(normalized.text):
         return PositionAnswer(
             PositionQuery.MOVE_SCOPE,
             Speech.of("Уточните: повторить последний ход или продиктовать всю партию?"),
         )
-    if LAST_MOVE.search(normalized.text):
+    if LAST_MOVE.search(stripped) or LAST_MOVE.search(normalized.text):
         if colour is not None:
             return PositionAnswer(PositionQuery.HISTORY, describe_historical_move(board, 1, colour))
         return PositionAnswer(PositionQuery.LAST_MOVE, describe_last_move(board))
     if _TURN.search(normalized.text):
         side = "белых" if board.turn == chess.WHITE else "черных"
         return PositionAnswer(PositionQuery.TURN, Speech.of(f"Сейчас ход {side}."))
-    if _CHECK.search(normalized.text):
-        if not board.is_check():
-            return PositionAnswer(PositionQuery.CHECK, Speech.of("Сейчас шаха нет."))
-        side = "белому" if board.turn == chess.WHITE else "черному"
-        return PositionAnswer(PositionQuery.CHECK, Speech.of(f"Шах {side} королю."))
-    if MATE_STATUS.search(normalized.text):
+    # Explicit mate questions («есть ли шах и мат») must outrank the shorter «есть ли шах».
+    if MATE_STATUS.search(stripped):
         if board.is_checkmate():
             return PositionAnswer(PositionQuery.MATE, Speech.of("Да, на доске мат."))
         if board.is_stalemate():
@@ -351,6 +391,14 @@ def answer_position_query(
         if board.is_check():
             return PositionAnswer(PositionQuery.MATE, Speech.of("Мата нет. Сейчас шах."))
         return PositionAnswer(PositionQuery.MATE, Speech.of("Сейчас мата нет."))
+    if _CHECK.search(stripped):
+        if board.is_checkmate():
+            side = "белому" if board.turn == chess.WHITE else "черному"
+            return PositionAnswer(PositionQuery.CHECK, Speech.of(f"Шах и мат {side} королю."))
+        if not board.is_check():
+            return PositionAnswer(PositionQuery.CHECK, Speech.of("Сейчас шаха нет."))
+        side = "белому" if board.turn == chess.WHITE else "черному"
+        return PositionAnswer(PositionQuery.CHECK, Speech.of(f"Шах {side} королю."))
     if _SLOWLY.search(normalized.text):
         spelled = square or _last_named_square(board)
         if spelled is None:
