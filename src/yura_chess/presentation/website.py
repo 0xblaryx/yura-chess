@@ -426,7 +426,6 @@ SITE_CSS = (
     .article li { color: var(--muted); }
     .article strong { color: var(--text); }
     .review-form { display: grid; gap: 18px; }
-    .review-form label { display: block; margin-bottom: 6px; font-weight: 700; }
     .review-form textarea {
       display: block;
       width: 100%;
@@ -1832,31 +1831,24 @@ _REVIEWS_PAGE_BODY = f"""    <header>
       <a class="piece home" href="{LANDING_PATH}" aria-label="На главную «Шахматы с Юрой»">♞</a>
       <h1>Оставить отзыв о «Шахматах с Юрой»</h1>
       <p class="lead">
-        Оставьте публичный отзыв в Яндекс Диалогах или напишите без публикации через форму ниже.
+        Оцените навык в Яндекс Диалогах или напишите мне через форму ниже.
       </p>
       <div class="hero-actions">
-        <a class="launch-action" href="{REVIEWS_PATH}/dialogs?source=guide">Оставить отзыв в Яндексе</a>
+        <a
+          class="launch-action"
+          href="{REVIEWS_PATH}/dialogs?source=guide"
+          target="_blank"
+          rel="noopener noreferrer"
+        >Оставить отзыв в Яндексе</a>
       </div>
     </header>
 
+    <section class="article" id="review-form" tabindex="-1"
+             aria-labelledby="review-form-heading"{{review_description}}>
+{{review_form}}
+    </section>
+
     <section class="article">
-      <h2 id="skill-review-heading">Отзыв о навыке в Яндекс Диалогах</h2>
-      <ol class="steps">
-        <li><strong>Откройте карточку навыка</strong>
-            Нажмите кнопку «Оставить отзыв в Яндексе» выше.
-            Откроется карточка «Шахматы с Юрой» в каталоге Яндекс Диалогов.</li>
-        <li><strong>Войдите в аккаунт</strong>
-            Войдите через Яндекс ID, если страница попросит авторизоваться.</li>
-        <li><strong>Выберите оценку</strong>
-            Найдите раздел «Оцените “Шахматы с Юрой”» и выберите число звёзд.
-            Если раздел не виден сразу, прокрутите карточку вниз.</li>
-        <li><strong>Напишите отзыв</strong>
-            В форме Яндекса напишите впечатления об игре и отправьте отзыв.</li>
-      </ol>
-      <p>
-        Можно рассказать, на каком устройстве вы играли, удобно ли называть ходы и слушать ответы,
-        что хотелось бы изменить. Пишите о собственном опыте — любая честная оценка полезна.
-      </p>
       <h2 id="website-review-heading">Отзыв о сайте в Яндекс Браузере</h2>
       <p>
         Через значок щита у адреса можно оценить <strong>сайт yurachess.ru</strong>.
@@ -1880,11 +1872,6 @@ _REVIEWS_PAGE_BODY = f"""    <header>
         справку Яндекс Браузера об отзывах</a>.
       </p>
     </section>
-
-    <section class="article" id="review-form" tabindex="-1"
-             aria-labelledby="review-form-heading"{{review_description}}>
-{{review_form}}
-    </section>
 """
 
 
@@ -1907,7 +1894,7 @@ def render_reviews_page(
         Если хотите поделиться отзывом без публикации, напишите мне через форму ниже.</p>
       <form class="review-form" method="post" action="{REVIEW_SUBMIT_PATH}#review-form">
         <div>
-          <label for="review-message">Отзыв</label>
+          <label class="visually-hidden" for="review-message">Отзыв</label>
           <textarea id="review-message" name="message" rows="5" maxlength="{REVIEW_MESSAGE_MAX_LENGTH}"
                     aria-describedby="{textarea_described}"{invalid_attr} required>
 {escape(message)}</textarea>

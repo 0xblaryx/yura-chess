@@ -34,19 +34,18 @@ def test_every_public_page_has_a_review_link_in_header_and_footer(html: str) -> 
     assert all('href="/reviews"' in nav and "Оставить отзыв" in nav for nav in navs)
 
 
-def test_review_guide_provides_the_steps_without_redirecting_readers_to_itself() -> None:
+def test_review_guide_opens_yandex_dialogs_in_new_tab() -> None:
     html = website.REVIEWS_PAGE_HTML
     hero = html.split("<header>", 1)[1].split("</header>", 1)[0]
-    skill_section = html.split('<h2 id="skill-review-heading">', 1)[1].split('<h2 id="website-review-heading">', 1)[0]
 
     assert '<a href="/reviews" aria-current="page">Оставить отзыв</a>' in html
-    assert '<a class="launch-action" href="/reviews/dialogs?source=guide">Оставить отзыв в Яндексе</a>' in hero
-    assert "Яндекс ID" in skill_section
-    assert "Оцените “Шахматы с Юрой”" in skill_section
-    assert "звёзд" in skill_section
-    assert "напишите впечатления об игре и отправьте отзыв" in skill_section
-    assert "Если вы играете на Станции" not in skill_section
-    assert "Эта инструкция находится по адресу" not in skill_section
+    assert re.search(
+        r'class="launch-action"\s+href="/reviews/dialogs\?source=guide"\s+target="_blank"\s+rel="noopener noreferrer"',
+        hero,
+    )
+    assert "Оставить отзыв в Яндексе" in hero
+    assert "Если вы играете на Станции" not in html
+    assert "Эта инструкция находится по адресу" not in html
 
 
 def test_browser_review_guide_keeps_website_reviews_separate_from_skill_ratings() -> None:
@@ -153,10 +152,9 @@ def test_reviews_page_offers_a_native_form_after_the_yandex_guides() -> None:
     assert "Отзыв получит команда проекта. Пожалуйста, не указывайте личные данные." not in form
     assert 'name="rating"' not in form
     assert "<select" not in form
-    assert '<label for="review-message">Отзыв</label>' in form
+    assert '<label class="visually-hidden" for="review-message">Отзыв</label>' in form
     assert 'name="message"' in form and 'maxlength="1000"' in form
-    assert html.index('id="skill-review-heading"') < html.index('id="website-review-heading"')
-    assert html.index('id="website-review-heading"') < html.index('id="review-form"') < html.index("<footer>")
+    assert html.index('id="review-form"') < html.index('id="website-review-heading"') < html.index("<footer>")
 
 
 def test_story_page_links_family_archive_and_full_radio_recording() -> None:
