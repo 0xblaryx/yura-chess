@@ -17,6 +17,7 @@ it stored the first time.
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import dataclass
 from time import monotonic
 from typing import Protocol
@@ -25,7 +26,7 @@ import chess
 from sqlalchemy.orm import Session, sessionmaker
 
 from yura_chess.application.command_router import ReviewQuestion, ReviewRequest
-from yura_chess.application.game_service import select_game_engine
+from yura_chess.application.game_service import RequestContext, select_game_engine
 from yura_chess.application.training_service import PositionSearch
 from yura_chess.domain.analysis import (
     BLUNDER_CENTIPAWNS,
@@ -50,7 +51,10 @@ from yura_chess.settings import Settings
 from yura_chess.storage.analysis_repository import AnalysisRepository
 from yura_chess.storage.database import run_transaction
 from yura_chess.storage.game_repository import GameRepository
+from yura_chess.storage.models import RequestReplayRow
 from yura_chess.storage.review_repository import ReviewRepository, ReviewRevisionConflictError
+
+_BRANCH_REPLY_KIND = "review_branch"
 
 # How many player moves one voice turn may value; the rest waits for «продолжить
 # разбор». The Alice budget and fast review profile set this upper bound.
@@ -238,6 +242,7 @@ class ReviewService:
         self,
         owner_key: str,
         game: GameState,
+        request: RequestContext | None = None,
         *,
         deadline: float | None = None,
         allow_background: bool = True,
@@ -245,8 +250,17 @@ class ReviewService:
         """Open a training game from the turning-point position.
 
         The branch is a new game with its own id: the finished one keeps its
-        history, revision and status exactly as they were.
+        history, revision and status exactly as they were. When `request` is
+        supplied, the replay key is claimed atomically with the new game so a
+        timed-out or retried confirmation never creates a duplicate branch.
         """
+        if request is not None:
+            existing = await run_transaction(
+                self._session_factory,
+                lambda session: _load_stored_branch(session, owner_key, request),
+            )
+            if existing is not None:
+                return existing
         hard_deadline = deadline if deadline is not None else monotonic() + self._settings.webhook_deadline_seconds
         losses, complete, _ = await self._valuations(owner_key, game, self._latest_search_start(hard_deadline))
         if not complete:
@@ -257,24 +271,45 @@ class ReviewService:
         if turning is None:
             return None, Speech.of("Переломного момента я не нашел, переигрывать нечего.")
         board = _board_before(game, turning.ply)
+        number = board.fullmove_number
+        side = "чёрными" if game.player_color is PlayerColor.BLACK else "белыми"
+        speech = Speech.of(
+            f"Играем с хода {number} в режиме тренера. Прошлая партия сохранена. "
+            f"Вы играете {side}. Скажите «какая позиция» или назовите ход."
+        )
 
-        def create_branch(session: Session) -> GameState:
+        def create_branch(session: Session) -> tuple[str, Speech]:
+            repository = GameRepository(session)
+            replay: RequestReplayRow | None = None
+            if request is not None:
+                replay, created = repository.record_request(
+                    request.skill_id,
+                    request.session_id,
+                    request.message_id,
+                    request.fingerprint,
+                    owner_key,
+                    traffic_source=request.traffic_source,
+                    for_update=True,
+                )
+                if not created:
+                    stored = stored_review_branch(replay)
+                    if stored is not None:
+                        return stored
+                    if replay.game_id is not None:
+                        return replay.game_id, speech
             engine = select_game_engine(session, owner_key, game.engine)
-            return GameRepository(session).create_game(
+            branch = repository.create_game(
                 owner_key,
                 game.player_color,
                 engine,
                 initial_fen=board.fen(),
                 mode=GameMode.TRAINING,
             )
+            if replay is not None:
+                repository.store_response(replay, _branch_payload(branch.id, speech.text), branch.id)
+            return branch.id, speech
 
-        branch = await run_transaction(self._session_factory, create_branch, retry_deadlock=True)
-        number = board.fullmove_number
-        side = "чёрными" if game.player_color is PlayerColor.BLACK else "белыми"
-        return branch.id, Speech.of(
-            f"Играем с хода {number} в режиме тренера. Прошлая партия сохранена. "
-            f"Вы играете {side}. Скажите «какая позиция» или назовите ход."
-        )
+        return await run_transaction(self._session_factory, create_branch, retry_deadlock=True)
 
     async def _summary(
         self,
@@ -755,3 +790,38 @@ def _result_text(game: GameState) -> str:
     if outcome.winner is None:
         return "Партия закончилась вничью."
     return "Вы выиграли." if outcome.winner is game.player_color else "Вы проиграли."
+
+
+def _branch_payload(game_id: str, text: str) -> str:
+    return json.dumps(
+        {"kind": _BRANCH_REPLY_KIND, "game_id": game_id, "text": text},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
+def stored_review_branch(replay: RequestReplayRow) -> tuple[str, Speech] | None:
+    if replay.response_payload is None:
+        return None
+    try:
+        payload = json.loads(replay.response_payload)
+    except (TypeError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("kind") != _BRANCH_REPLY_KIND:
+        return None
+    game_id = payload.get("game_id")
+    text = payload.get("text")
+    if not isinstance(game_id, str) or not game_id or not isinstance(text, str):
+        return None
+    return game_id, Speech.of(text)
+
+
+def _load_stored_branch(session: Session, owner_key: str, request: RequestContext) -> tuple[str, Speech] | None:
+    replay = GameRepository(session).get_request_replay(
+        request.skill_id,
+        request.session_id,
+        request.message_id,
+        request.fingerprint,
+        owner_key,
+    )
+    return stored_review_branch(replay) if replay is not None else None

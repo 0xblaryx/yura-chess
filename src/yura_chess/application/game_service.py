@@ -41,7 +41,7 @@ from yura_chess.domain.results import (
 from yura_chess.engine.stockfish import EngineSearchTimeoutError, EngineUnavailableError
 from yura_chess.storage.database import run_transaction
 from yura_chess.storage.feedback_repository import FeedbackRepository
-from yura_chess.storage.game_repository import GameRepository
+from yura_chess.storage.game_repository import GameRepository, RevisionConflictError
 from yura_chess.storage.models import RequestReplayRow
 from yura_chess.storage.preferences_repository import PreferencesRepository
 from yura_chess.storage.usage_repository import UsageRepository
@@ -511,13 +511,20 @@ class GameService:
         game_id: str,
         move_uci: str,
         request: RequestContext,
+        *,
+        expected_revision: int | None = None,
     ) -> TurnResult:
         def prepare(session: Session) -> _PreparedMove:
             repository = GameRepository(session)
-            state = repository.load(game_id, owner_key)
             replay, created = self._claim(repository, request, owner_key, game_id)
+            state = repository.load(game_id, owner_key, for_update=expected_revision is not None and created)
             if not created and replay.response_payload is not None:
                 return _PreparedMove(state=state, terminal_result=TurnResult.from_payload(replay.response_payload))
+
+            if created and expected_revision is not None and state.revision != expected_revision:
+                raise RevisionConflictError(
+                    f"game {game_id} is at revision {state.revision}, expected {expected_revision}"
+                )
 
             # Which ply the optional observer is owed. Re-observation is safe:
             # checkpoints are idempotent, and a retry may be the first request
@@ -743,11 +750,14 @@ class GameService:
 
         def settle(session: Session) -> TurnResult:
             repository = GameRepository(session)
-            replay, _ = self._claim(repository, request, owner_key, state.id)
+            # Lock the replay row first so concurrent Transaction B workers for
+            # the same request serialize on it and the loser replays the winner's
+            # settled answer instead of failing with a revision conflict.
+            replay, _ = self._claim(repository, request, owner_key, state.id, for_update=True)
             if replay.response_payload is not None:
                 # A concurrent retry already settled this turn.
                 return TurnResult.from_payload(replay.response_payload)
-            current = repository.load(state.id, owner_key)
+            current = repository.load(state.id, owner_key, for_update=True)
             if current.revision != state.revision:
                 # Another writer moved the game on; report what is true now
                 # instead of applying a reply computed for a stale position. The
@@ -806,7 +816,27 @@ class GameService:
             )
             return self._finalize(repository, replay, result)
 
-        return await run_transaction(self._session_factory, settle)
+        try:
+            return await run_transaction(self._session_factory, settle, retry_deadlock=True)
+        except RevisionConflictError:
+            # Defense-in-depth: if a rival settlement committed the same request
+            # key before our rollback, replay the winning result instead of failing.
+            def recover(session: Session) -> TurnResult | None:
+                replay = GameRepository(session).get_request_replay(
+                    request.skill_id,
+                    request.session_id,
+                    request.message_id,
+                    request.fingerprint,
+                    owner_key,
+                )
+                if replay is not None and replay.response_payload is not None:
+                    return TurnResult.from_payload(replay.response_payload)
+                return None
+
+            recovered = await run_transaction(self._session_factory, recover)
+            if recovered is not None:
+                return recovered
+            raise
 
     @staticmethod
     def _claim(
@@ -814,6 +844,8 @@ class GameService:
         request: RequestContext,
         owner_key: str,
         game_id: str | None = None,
+        *,
+        for_update: bool = False,
     ) -> tuple[RequestReplayRow, bool]:
         return repository.record_request(
             request.skill_id,
@@ -823,6 +855,7 @@ class GameService:
             owner_key,
             game_id,
             request.traffic_source,
+            for_update=for_update,
         )
 
     @staticmethod

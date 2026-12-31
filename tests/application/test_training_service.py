@@ -180,14 +180,33 @@ async def test_declined_hint_phrases_never_deliver_a_hint_or_advance_stage(
         ("будь тренером", TrainingQuestion.ENABLE),
         ("тренируй меня", TrainingQuestion.ENABLE),
         ("включи режим тренера", TrainingQuestion.ENABLE),
+        ("не могу играть без подсказок включи режим тренера", TrainingQuestion.ENABLE),
         ("не подскажешь ход", TrainingQuestion.HINT),
+        ("мне надо подсказку", TrainingQuestion.HINT),
+        ("мне нужно подсказать ход", TrainingQuestion.HINT),
+        ("почему ты не подсказываешь", TrainingQuestion.HINT),
     ],
 )
-def test_positive_trainer_and_polite_hint_phrases_still_route_correctly(
+async def test_positive_trainer_and_polite_hint_phrases_still_route_correctly(
     utterance: str,
     expected: TrainingQuestion,
+    session_factory: sessionmaker[Session],
+    offline_settings: Settings,
 ) -> None:
     assert route(utterance, chess.Board()).training == TrainingRequest(expected)
+
+    conversation = ConversationService(session_factory, FakeEngine(scores={"e2e4": 120}), offline_settings)
+    started = await conversation.handle(OWNER, "", context(1))
+    game_id = started.state.game_id or ""
+    if expected is TrainingQuestion.ENABLE:
+        reply = await conversation.handle(OWNER, utterance, context(2), started.state)
+        assert load(session_factory, game_id).mode is GameMode.TRAINING
+        assert "Включаю режим тренера" in reply.speech.text
+    else:
+        enabled = await conversation.handle(OWNER, "включи режим тренера", context(2), started.state)
+        reply = await conversation.handle(OWNER, utterance, context(3), enabled.state)
+        assert load(session_factory, game_id).mode is GameMode.TRAINING
+        assert "Подсказка:" in reply.speech.text
 
 
 async def test_advice_in_an_honest_game_offers_the_trainer_without_answering(

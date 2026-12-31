@@ -1555,3 +1555,28 @@ async def test_alice_session_state_binds_review_question_to_reviewed_game_and_br
     alice_resp = _compose(make_req(g_a.id, {}), confirmed_branch, offline_settings.identity_salt)
     assert alice_resp.user_state_update is not None
     assert alice_resp.user_state_update.game_id == confirmed_branch.turn.game_id
+
+
+async def test_concurrent_start_branch_with_same_request_creates_one_game(
+    session_factory: sessionmaker[Session],
+    offline_settings: Settings,
+) -> None:
+    """Blocking #2: concurrent or retried start_branch with the same RequestContext creates one branch."""
+    finished = finished_game(session_factory)
+    service = ReviewService(session_factory, FakeEngine(scores={"d2d4": 250}, default=0), offline_settings)
+    req = context(77)
+
+    (first_id, first_speech), (second_id, second_speech) = await asyncio.gather(
+        service.start_branch(OWNER, finished, request=req),
+        service.start_branch(OWNER, finished, request=req),
+    )
+    replayed_id, replayed_speech = await service.start_branch(OWNER, finished, request=req)
+
+    assert first_id is not None
+    assert first_id == second_id == replayed_id
+    assert first_speech == second_speech == replayed_speech
+    with session_scope(session_factory) as session:
+        from sqlalchemy import text
+
+        count = session.execute(text("SELECT COUNT(*) FROM games WHERE mode = 'training'")).scalar_one()
+    assert count == 1

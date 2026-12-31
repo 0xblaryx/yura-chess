@@ -756,3 +756,52 @@ async def test_redelivered_start_continue_resign_claim_draw_and_undo_are_idempot
     assert first_draw.status is TurnStatus.GAME_OVER
     assert first_draw.outcome is not None and first_draw.outcome.end is GameEnd.THREEFOLD_REPETITION
     assert second_draw == replace(first_draw, replayed=True)
+
+
+async def test_concurrent_transaction_b_settlements_return_identical_winning_result(
+    session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Significant #3: racing Transaction B workers for one request must agree on the winner's answer."""
+    from threading import Barrier
+
+    subject = service(session_factory, FakeEngine(("e7e5", "d7d5")))
+    started = await subject.start_game(OWNER, request("txb-start"))
+    game_id = started.game_id
+    move_req = request("txb-move")
+
+    # Commit Transaction A once (player move e2e4 + pending engine turn), leaving replay unfinalized.
+    with session_scope(session_factory) as session:
+        repo = GameRepository(session)
+        state = repo.load(game_id, OWNER)
+        repo.record_request(
+            move_req.skill_id,
+            move_req.session_id,
+            move_req.message_id,
+            move_req.fingerprint,
+            OWNER,
+            game_id,
+        )
+        pending_state = repo.begin_engine_turn(game_id, OWNER, state.revision, "e2e4", "pending-token-1")
+
+    barrier = Barrier(2, timeout=3.0)
+    original_record = GameRepository.record_request
+
+    def synchronized_record(self: GameRepository, *args: object, **kwargs: object):  # noqa: ANN202
+        if kwargs.get("for_update"):
+            barrier.wait()
+        return original_record(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(GameRepository, "record_request", synchronized_record)
+
+    first, second = await asyncio.gather(
+        subject._play_engine_move(OWNER, pending_state, "pending-token-1", "e2e4", move_req),
+        subject._play_engine_move(OWNER, pending_state, "pending-token-1", "e2e4", move_req),
+    )
+
+    assert first.status is TurnStatus.OK and second.status is TurnStatus.OK
+    assert first.engine_move == second.engine_move
+    assert first.moves == second.moves
+    assert first.revision == second.revision
+    assert {first.replayed, second.replayed} == {False, True}
+    assert load(session_factory, game_id).moves == first.moves

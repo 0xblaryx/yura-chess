@@ -44,7 +44,7 @@ from yura_chess.application.game_service import (
     stored_level_change,
 )
 from yura_chess.application.puzzle_service import OpenPuzzle, PuzzleReply, PuzzleService, stored_puzzle_reply
-from yura_chess.application.review_service import ReviewPrecomputeCoordinator, ReviewService
+from yura_chess.application.review_service import ReviewPrecomputeCoordinator, ReviewService, stored_review_branch
 from yura_chess.application.training_service import PositionSearch, TrainingService
 from yura_chess.domain.game import EngineSettings, GameMode, GameState, GameStatus, PlayerColor
 from yura_chess.domain.preferences import (
@@ -271,6 +271,7 @@ class _InitialContext:
     request_seen: bool
     replayed_puzzle: PuzzleReply | None = None
     replayed_level: LevelChange | None = None
+    replayed_branch: tuple[GameState, Speech] | None = None
     replayed_turn: TurnResult | None = None
     resume_game: GameState | None = None
 
@@ -352,6 +353,26 @@ class ConversationService:
                     pending_action=None,
                 ),
             )
+        elif initial.replayed_branch is not None:
+            branch, speech = initial.replayed_branch
+            replay_state = replace(
+                self._with_game(prior_state, branch),
+                last_heard=route(utterance).normalized.text or prior_state.last_heard,
+                clarification=None,
+                position_page=0,
+                help=None,
+                reviewing=False,
+                review_question=None,
+                review_game_id=None,
+                pending_action=None,
+            )
+            reply = ConversationReply(
+                speech,
+                replay_state,
+                turn=TurnResult.from_state(branch, TurnStatus.OK),
+                preferences=preferences,
+                sound=SoundEvent.START,
+            )
         elif initial.replayed_turn is not None or initial.resume_game is not None:
             replayed = (
                 initial.replayed_turn
@@ -409,6 +430,15 @@ class ConversationService:
             level_change = stored_level_change(replay)
             if level_change is not None:
                 return _InitialContext(preferences=preferences, request_seen=True, replayed_level=level_change)
+            branch_reply = stored_review_branch(replay)
+            if branch_reply is not None:
+                branch_id, branch_speech = branch_reply
+                branch_state = repository.load(branch_id, owner_key)
+                return _InitialContext(
+                    preferences=preferences,
+                    request_seen=True,
+                    replayed_branch=(branch_state, branch_speech),
+                )
             if replay.alice_response_payload is None:
                 if replay.response_payload is not None:
                     return _InitialContext(
@@ -778,7 +808,13 @@ class ConversationService:
         ):
             candidate = game or await self._games.find_latest_active_game(owner_key)
             if candidate is not None and routed.move is not None:
-                result = await self._games.play_move(owner_key, candidate.id, routed.move, request)
+                result = await self._games.play_move(
+                    owner_key,
+                    candidate.id,
+                    routed.move,
+                    request,
+                    expected_revision=candidate.revision,
+                )
                 reply = await self._turn_reply(
                     owner_key,
                     result,
@@ -962,6 +998,7 @@ class ConversationService:
                     branch_id, speech = await self._review.start_branch(
                         owner_key,
                         base,
+                        request=request,
                         deadline=deadline,
                         allow_background=request.traffic_source != "test",
                     )
@@ -1409,7 +1446,13 @@ class ConversationService:
             result = await self._games.continue_game(owner_key, game.id, request)
             return await self._turn_reply(owner_key, result, next_state, preferences)
         if routed.kind is CommandKind.MOVE and routed.move is not None:
-            result = await self._games.play_move(owner_key, game.id, routed.move, request)
+            result = await self._games.play_move(
+                owner_key,
+                game.id,
+                routed.move,
+                request,
+                expected_revision=game.revision,
+            )
             reply = await self._turn_reply(owner_key, result, next_state, preferences, echo_player_move=True)
             return await self._with_training_warning(owner_key, reply)
 

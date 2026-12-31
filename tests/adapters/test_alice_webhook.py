@@ -13,6 +13,7 @@ from threading import Event
 from time import monotonic
 from typing import Any
 
+import anyio
 import chess
 import httpx
 import pytest
@@ -61,7 +62,7 @@ from yura_chess.presentation.feedback_speech import REVIEW_BUTTON_TITLE, REVIEW_
 from yura_chess.presentation.help_speech import HelpState, HelpTopic
 from yura_chess.presentation.move_speech import PAUSE_MARKUP
 from yura_chess.settings import Settings
-from yura_chess.storage.database import session_scope
+from yura_chess.storage.database import database_thread_limiter, run_transaction, session_scope
 from yura_chess.storage.game_repository import GameRepository, RevisionConflictError
 from yura_chess.storage.models import PuzzleProfileRow, UsageRequestRow, UsageUserRow
 from yura_chess.storage.puzzle_repository import PuzzleRepository
@@ -2215,3 +2216,213 @@ async def test_screen_only_buttons_are_explicitly_exempt_and_have_spoken_equival
     assert shown["response"]["buttons"] == [{"title": DAILY_BUTTON_TITLE, "hide": True}]
     assert "buttons" not in spoken["response"]
     assert "задача дня" in spoken["response"]["text"].casefold()
+
+
+async def test_concurrent_undo_rejects_stale_move_resolution_instead_of_applying_ambiguously(
+    session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blocking #1: 1.d4 d5 2.Nf3 Nf6 3.Nc3 e6 + concurrent undo must not silently play f3d2."""
+    owner = owner_key(SecretStr(TEST_IDENTITY_SALT), USER_A, "device-1")
+    with session_scope(session_factory) as session:
+        repo = GameRepository(session)
+        game = repo.create_game(owner, PlayerColor.WHITE)
+        game = repo.append_moves(
+            game.id,
+            owner,
+            game.revision,
+            ("d2d4", "d7d5", "g1f3", "g8f6", "b1c3", "e7e6"),
+        )
+    game_id = game.id
+    original_play_move = GameService.play_move
+    undid = False
+
+    async def undo_before_play_move(
+        self: GameService,
+        owner_k: str,
+        gid: str,
+        move_uci: str,
+        req: RequestContext,
+        *,
+        expected_revision: int | None = None,
+    ):  # noqa: ANN202
+        nonlocal undid
+        if not undid:
+            undid = True
+            # Simulate a concurrent undo taking back 3.Nc3 e6 after «конь на д два» was resolved as f3d2.
+            with session_scope(session_factory) as session:
+                repo = GameRepository(session)
+                current = repo.load(gid, owner_k)
+                repo.truncate_moves(gid, owner_k, current.revision, 4)
+        return await original_play_move(self, owner_k, gid, move_uci, req, expected_revision=expected_revision)
+
+    monkeypatch.setattr(GameService, "play_move", undo_before_play_move)
+
+    async with build_client(session_factory) as client:
+        # At 1.d4 d5 2.Nf3 Nf6 3.Nc3 e6, «конь на д два» resolves uniquely to f3d2;
+        # after the concurrent undo restores Nb1, both Nb1 and Nf3 can reach d2.
+        raced = (
+            await client.post(
+                "/alice/webhook",
+                json=alice_request(
+                    2,
+                    command="конь на д два",
+                    state={"game_id": game_id, "revision": game.revision},
+                ),
+            )
+        ).json()
+        # Repeating the same command now resolves against the post-undo board and asks for clarification.
+        clarified = (
+            await client.post(
+                "/alice/webhook",
+                json=alice_request(
+                    3,
+                    command="конь на д два",
+                    state={"game_id": game_id, "revision": game.revision + 1},
+                ),
+            )
+        ).json()
+
+    assert undid is True
+    assert "Позиция уже изменилась" in raced["response"]["text"]
+    assert "Уточните:" in clarified["response"]["text"]
+    with session_scope(session_factory) as session:
+        stored = GameRepository(session).load(game_id, owner)
+    assert stored.moves == ("d2d4", "d7d5", "g1f3", "g8f6")
+
+
+async def test_retried_training_branch_confirmation_creates_only_one_branch_game(
+    session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blocking #2: losing the Alice cache write after branch creation must not spawn a duplicate game on retry."""
+    owner = owner_key(SecretStr(TEST_IDENTITY_SALT), USER_A, "device-1")
+    with session_scope(session_factory) as session:
+        repo = GameRepository(session)
+        finished = repo.create_game(owner, PlayerColor.WHITE)
+        finished = repo.append_moves(
+            finished.id,
+            owner,
+            finished.revision,
+            ("e2e4", "e7e5", "d2d4", "e5d4"),
+            status=GameStatus.RESIGNED,
+        )
+
+    class BlunderEngine(FakeEngine):
+        async def analyse(
+            self,
+            board: chess.Board,
+            search_time: float | None = None,
+            candidates: int | None = None,
+        ):  # noqa: ANN202
+            from yura_chess.domain.analysis import MoveCandidate, PositionAnalysis, Score
+
+            mover = PlayerColor.WHITE if board.turn == chess.WHITE else PlayerColor.BLACK
+            if board.turn == chess.WHITE and board.fullmove_number == 2:
+                # White is ahead (+250 cp) before ply 2 (d2d4).
+                score = Score(centipawns=250)
+            elif board.turn == chess.BLACK and board.fullmove_number == 2 and board.piece_at(chess.D4) is not None:
+                # Black is ahead (+300 cp, i.e. -300 cp for White) after ply 2 -> turning point!
+                score = Score(centipawns=300)
+            else:
+                score = Score(centipawns=0)
+            best = next(iter(board.legal_moves)).uci()
+            return PositionAnalysis(
+                fen=board.fen(),
+                side_to_move=mover,
+                depth=8,
+                candidates=(MoveCandidate(move=best, score=score),),
+            )
+
+    async def fail_cache_write(*args: object, **kwargs: object) -> str:
+        raise RuntimeError("simulated timeout before alice cache write")
+
+    async with build_client(session_factory, engine=BlunderEngine()) as client:
+        asked = (
+            await client.post(
+                "/alice/webhook",
+                json=alice_request(
+                    1,
+                    command="сыграть эту позицию заново",
+                    state={"game_id": finished.id, "revision": finished.revision},
+                ),
+            )
+        ).json()
+        assert asked["session_state"]["pending_action"]["kind"] == "review"
+
+        confirm_payload = alice_request(
+            2,
+            command="да",
+            state={"game_id": finished.id, "revision": finished.revision},
+            session_state=asked["session_state"],
+        )
+        monkeypatch.setattr(ConversationService, "store_response_with_prompts", fail_cache_write)
+        first = (await client.post("/alice/webhook", json=confirm_payload)).json()
+        monkeypatch.undo()
+        retried = (await client.post("/alice/webhook", json=confirm_payload)).json()
+
+    assert first["user_state_update"]["game_id"] != finished.id
+    assert retried["user_state_update"]["game_id"] == first["user_state_update"]["game_id"]
+    assert retried["response"]["text"] == first["response"]["text"]
+    with session_scope(session_factory) as session:
+        total_games = session.execute(text("SELECT COUNT(*) FROM games")).scalar_one()
+    assert total_games == 2
+
+
+async def test_saturated_db_threadpool_does_not_starve_or_damage_stockfish_workers(
+    session_factory: sessionmaker[Session],
+) -> None:
+    """Significant #5: saturating the DB capacity limiter must leave Stockfish responsive and healthy."""
+    limiter = database_thread_limiter(session_factory)
+    entered = 0
+    entered_lock = asyncio.Event()
+    release = Event()
+
+    def stalled_db_call(_session: Session) -> str:
+        nonlocal entered
+        entered += 1
+        release.wait(timeout=3.0)
+        return "ok"
+
+    class HealthyProcess:
+        def best_move(self, board: chess.Board, search_time: float, *, level: int | None = None) -> str:
+            return next(iter(board.legal_moves)).uci()
+
+        def close(self) -> None:
+            return None
+
+    pool_settings = Settings(  # type: ignore[call-arg]
+        environment="test",
+        database_url=UNREACHABLE_DATABASE_URL,
+        identity_salt=TEST_IDENTITY_SALT,
+        engine_pool_size=2,
+        engine_acquire_timeout_seconds=0.2,
+        engine_move_deadline_seconds=0.5,
+    )
+    pool = StockfishPool(pool_settings, process_factory=lambda: HealthyProcess())  # type: ignore[arg-type,return-value]
+    await pool.start()
+
+    # Queue more stalled DB transactions than the DB limiter has tokens.
+    stalled_tasks = [
+        asyncio.create_task(run_transaction(session_factory, stalled_db_call)) for _ in range(limiter.total_tokens + 5)
+    ]
+    try:
+        deadline = monotonic() + 2.0
+        while limiter.borrowed_tokens < limiter.total_tokens and monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert limiter.borrowed_tokens == limiter.total_tokens
+        assert anyio.to_thread.current_default_thread_limiter().borrowed_tokens == 0
+
+        # Stockfish must answer promptly on the isolated default pool and keep all workers ready.
+        started = monotonic()
+        move = await pool.best_move(chess.Board(), search_time=0.05)
+        elapsed = monotonic() - started
+
+        assert chess.Move.from_uci(move) in chess.Board().legal_moves
+        assert elapsed < 0.25
+        assert pool.ready_workers == pool.size
+        entered_lock.set()
+    finally:
+        release.set()
+        await asyncio.gather(*stalled_tasks)
+        await pool.stop()
