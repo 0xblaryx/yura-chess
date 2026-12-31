@@ -805,3 +805,45 @@ async def test_concurrent_transaction_b_settlements_return_identical_winning_res
     assert first.revision == second.revision
     assert {first.replayed, second.replayed} == {False, True}
     assert load(session_factory, game_id).moves == first.moves
+
+
+async def test_concurrent_duplicate_transaction_a_resumes_winner_on_fresh_snapshot(
+    session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Significant #3: duplicate Transaction A losing the insert race must resume on a fresh snapshot."""
+    from threading import Barrier
+
+    subject = service(session_factory, FakeEngine(("e7e5", "d7d5")))
+    started = await subject.start_game(OWNER, request("txa-start"))
+    game_id = started.game_id
+    move_req = request("txa-dup-move")
+
+    # Synchronize both workers AFTER their initial SELECT in _find_replay (both now hold
+    # REPEATABLE READ snapshots predating the winner's INSERT into request_replays & games).
+    barrier = Barrier(2, timeout=3.0)
+    original_find_replay = GameRepository._find_replay
+    hits = 0
+
+    def synchronized_find(
+        self: GameRepository, skill_id: str, session_id: str, message_id: str, for_update: bool = False
+    ):  # noqa: ANN202
+        nonlocal hits
+        result = original_find_replay(self, skill_id, session_id, message_id, for_update=for_update)
+        if not for_update and message_id == move_req.message_id and result is None and hits < 2:
+            hits += 1
+            barrier.wait()
+        return result
+
+    monkeypatch.setattr(GameRepository, "_find_replay", synchronized_find)
+
+    first, second = await asyncio.gather(
+        subject.play_move(OWNER, game_id, "e2e4", move_req, expected_revision=1),
+        subject.play_move(OWNER, game_id, "e2e4", move_req, expected_revision=1),
+    )
+
+    assert first.status is TurnStatus.OK and second.status is TurnStatus.OK
+    assert first.moves == second.moves
+    assert len(first.moves) == 2 and first.moves[0] == "e2e4"
+    assert first.revision == second.revision
+    assert load(session_factory, game_id).moves == first.moves

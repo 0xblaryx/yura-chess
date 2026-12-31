@@ -178,13 +178,17 @@ async def test_declined_hint_phrases_never_deliver_a_hint_or_advance_stage(
     ("utterance", "expected"),
     [
         ("будь тренером", TrainingQuestion.ENABLE),
+        ("побудь тренером", TrainingQuestion.ENABLE),
         ("тренируй меня", TrainingQuestion.ENABLE),
+        ("потренируй меня", TrainingQuestion.ENABLE),
         ("включи режим тренера", TrainingQuestion.ENABLE),
         ("не могу играть без подсказок включи режим тренера", TrainingQuestion.ENABLE),
         ("не подскажешь ход", TrainingQuestion.HINT),
         ("мне надо подсказку", TrainingQuestion.HINT),
         ("мне нужно подсказать ход", TrainingQuestion.HINT),
         ("почему ты не подсказываешь", TrainingQuestion.HINT),
+        ("А почему ты не подсказываешь?", TrainingQuestion.HINT),
+        ("Юра, почему ты не подсказываешь?", TrainingQuestion.HINT),
     ],
 )
 async def test_positive_trainer_and_polite_hint_phrases_still_route_correctly(

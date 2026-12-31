@@ -2426,3 +2426,179 @@ async def test_saturated_db_threadpool_does_not_starve_or_damage_stockfish_worke
         release.set()
         await asyncio.gather(*stalled_tasks)
         await pool.stop()
+
+    # BoardImageService DB lookups must also run on the isolated DB limiter, not the default Stockfish pool.
+    lookup_entered = Event()
+    lookup_release = Event()
+    settings = Settings(  # type: ignore[call-arg]
+        environment="test",
+        database_url=UNREACHABLE_DATABASE_URL,
+        identity_salt=TEST_IDENTITY_SALT,
+    )
+    images = BoardImageService(session_factory, settings, uploader=lambda _png: "img-isolated")
+    original_lookup = images._lookup
+
+    def slow_lookup(pos_hash: str, now):  # noqa: ANN001, ANN202
+        lookup_entered.set()
+        lookup_release.wait(timeout=2.0)
+        return original_lookup(pos_hash, now)
+
+    images._lookup = slow_lookup  # type: ignore[method-assign]
+    image_task = asyncio.create_task(images.image_id_for("f" * 64, lambda: b"png", budget_seconds=3.0))
+    try:
+        assert await asyncio.to_thread(lookup_entered.wait, 1.0)
+        assert limiter.borrowed_tokens >= 1
+        assert anyio.to_thread.current_default_thread_limiter().borrowed_tokens == 0
+    finally:
+        lookup_release.set()
+        await image_task
+
+
+@pytest.mark.parametrize("drop_alice_cache", [False, True])
+async def test_stale_move_rejection_is_idempotent_across_identical_redeliveries(
+    drop_alice_cache: bool,
+    session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blocking #1: 1.e4 e5 2.Nf3 Nc6 + undo + two identical message_ids must reject both and never commit."""
+    owner = owner_key(SecretStr(TEST_IDENTITY_SALT), USER_A, "device-1")
+    with session_scope(session_factory) as session:
+        repo = GameRepository(session)
+        game = repo.create_game(owner, PlayerColor.WHITE)
+        game = repo.append_moves(game.id, owner, game.revision, ("e2e4", "e7e5", "g1f3", "b8c6"))
+    game_id = game.id
+    original_play_move = GameService.play_move
+    undid = False
+
+    async def undo_before_play_move(
+        self: GameService,
+        owner_k: str,
+        gid: str,
+        move_uci: str,
+        req: RequestContext,
+        *,
+        expected_revision: int | None = None,
+    ):  # noqa: ANN202
+        nonlocal undid
+        if not undid:
+            undid = True
+            with session_scope(session_factory) as session:
+                repo = GameRepository(session)
+                current = repo.load(gid, owner_k)
+                repo.truncate_moves(gid, owner_k, current.revision, 2)
+        return await original_play_move(self, owner_k, gid, move_uci, req, expected_revision=expected_revision)
+
+    monkeypatch.setattr(GameService, "play_move", undo_before_play_move)
+    payload = alice_request(
+        2,
+        command="слон б пять",
+        state={"game_id": game_id, "revision": game.revision},
+    )
+
+    async with build_client(session_factory) as client:
+        first = (await client.post("/alice/webhook", json=payload)).json()
+        if drop_alice_cache:
+            with session_scope(session_factory) as session:
+                session.execute(text("UPDATE request_replays SET alice_response_payload = NULL"))
+        redelivered = (await client.post("/alice/webhook", json=payload)).json()
+
+    assert "Позиция уже изменилась" in first["response"]["text"]
+    assert "Позиция уже изменилась" in redelivered["response"]["text"]
+    with session_scope(session_factory) as session:
+        stored = GameRepository(session).load(game_id, owner)
+    assert stored.moves == ("e2e4", "e7e5")
+
+
+async def test_late_branch_replay_returns_immutable_opening_snapshot_and_card(
+    session_factory: sessionmaker[Session],
+) -> None:
+    """Significant #2: late retry of branch confirmation replays original opening FEN & card, not later moves."""
+    owner = owner_key(SecretStr(TEST_IDENTITY_SALT), USER_A, "device-1")
+    with session_scope(session_factory) as session:
+        repo = GameRepository(session)
+        finished = repo.create_game(owner, PlayerColor.WHITE)
+        finished = repo.append_moves(
+            finished.id,
+            owner,
+            finished.revision,
+            ("e2e4", "e7e5", "d2d4", "e5d4"),
+            status=GameStatus.RESIGNED,
+        )
+
+    class BlunderEngine(FakeEngine):
+        async def analyse(
+            self,
+            board: chess.Board,
+            search_time: float | None = None,
+            candidates: int | None = None,
+        ):  # noqa: ANN202
+            from yura_chess.domain.analysis import MoveCandidate, PositionAnalysis, Score
+
+            mover = PlayerColor.WHITE if board.turn == chess.WHITE else PlayerColor.BLACK
+            if board.turn == chess.WHITE and board.fullmove_number == 2:
+                score = Score(centipawns=250)
+            elif board.turn == chess.BLACK and board.fullmove_number == 2 and board.piece_at(chess.D4) is not None:
+                score = Score(centipawns=300)
+            else:
+                score = Score(centipawns=0)
+            best = next(iter(board.legal_moves)).uci()
+            return PositionAnalysis(
+                fen=board.fen(),
+                side_to_move=mover,
+                depth=8,
+                candidates=(MoveCandidate(move=best, score=score),),
+            )
+
+    images = _RecordingBoardImages(session_factory)
+    async with build_client(session_factory, engine=BlunderEngine(), board_images=images) as client:
+        asked = (
+            await client.post(
+                "/alice/webhook",
+                json=alice_request(
+                    1,
+                    command="сыграть эту позицию заново",
+                    state={"game_id": finished.id, "revision": finished.revision},
+                    screen=True,
+                ),
+            )
+        ).json()
+        confirm_payload = alice_request(
+            2,
+            command="да",
+            state={"game_id": finished.id, "revision": finished.revision},
+            session_state=asked["session_state"],
+            screen=True,
+        )
+        images.rendered_hashes.clear()
+        opened = (await client.post("/alice/webhook", json=confirm_payload)).json()
+        opening_hash = images.rendered_hashes[-1]
+        branch_id = opened["user_state_update"]["game_id"]
+
+        # Mutate the branch game with a real move before the late retry arrives.
+        moved = (
+            await client.post(
+                "/alice/webhook",
+                json=alice_request(
+                    3,
+                    command="пешка д два д три",
+                    state=opened["user_state_update"],
+                    session_state=opened["session_state"],
+                    screen=True,
+                ),
+            )
+        ).json()
+        mutated_hash = images.rendered_hashes[-1]
+        assert mutated_hash != opening_hash
+        assert moved["user_state_update"]["revision"] > opened["user_state_update"]["revision"]
+
+        # Drop Alice response cache so redelivery goes through ConversationService._load_initial_context.
+        with session_scope(session_factory) as session:
+            session.execute(text("UPDATE request_replays SET alice_response_payload = NULL WHERE message_id = '2'"))
+        images.rendered_hashes.clear()
+        replayed = (await client.post("/alice/webhook", json=confirm_payload)).json()
+
+    assert replayed["response"]["text"] == opened["response"]["text"]
+    assert replayed["user_state_update"] == opened["user_state_update"]
+    assert replayed["user_state_update"]["game_id"] == branch_id
+    assert replayed["user_state_update"]["revision"] == 1
+    assert images.rendered_hashes == [opening_hash]

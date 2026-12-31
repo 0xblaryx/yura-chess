@@ -51,6 +51,8 @@ logger = logging.getLogger(__name__)
 
 # A level change is not a turn, so nothing may later resume it as one.
 _LEVEL_CHANGE_KIND = "level_change"
+_REVISION_CONFLICT_KIND = "revision_conflict"
+_REVISION_CONFLICT_PAYLOAD = json.dumps({"kind": _REVISION_CONFLICT_KIND}, separators=(",", ":"))
 
 
 class MoveSearch(Protocol):
@@ -125,12 +127,13 @@ class RequestContext:
 
 @dataclass(frozen=True, slots=True)
 class _PreparedMove:
-    state: GameState
+    state: GameState | None = None
     terminal_result: TurnResult | None = None
     token: str | None = None
     player_move: str | None = None
     observed: int | None = None
     owed: bool = False
+    revision_conflict: bool = False
 
 
 def _preferred_skill_level(session: Session, preferences: PlayerPreferences, default: int) -> int:
@@ -186,7 +189,7 @@ class GameService:
     ) -> TurnResult:
         """Create a game; when the player takes Black the engine opens the position."""
 
-        def prepare(session: Session) -> GameState | TurnResult:
+        def prepare(session: Session, *, allow_fresh_retry: bool) -> GameState | TurnResult | None:
             repository = GameRepository(session)
             replay, created = self._claim(repository, request, owner_key)
             if created:
@@ -207,6 +210,8 @@ class GameService:
                 # A retried start must reuse the game the first delivery created.
                 if replay.response_payload is not None:
                     return TurnResult.from_payload(replay.response_payload)
+                if allow_fresh_retry:
+                    return None
                 if replay.game_id is None:
                     raise LookupError("claimed start request has neither a response nor a game")
                 state = repository.load(replay.game_id, owner_key)
@@ -214,7 +219,14 @@ class GameService:
                 return self._finalize(repository, replay, TurnResult.from_state(state, TurnStatus.OK))
             return state
 
-        prepared = await run_transaction(self._session_factory, prepare, retry_deadlock=True)
+        prepared = await run_transaction(
+            self._session_factory, lambda session: prepare(session, allow_fresh_retry=True), retry_deadlock=True
+        )
+        if prepared is None:
+            prepared = await run_transaction(
+                self._session_factory, lambda session: prepare(session, allow_fresh_retry=False), retry_deadlock=True
+            )
+        assert prepared is not None
         if isinstance(prepared, TurnResult):
             return prepared
         state = prepared
@@ -514,17 +526,27 @@ class GameService:
         *,
         expected_revision: int | None = None,
     ) -> TurnResult:
-        def prepare(session: Session) -> _PreparedMove:
+        def prepare(session: Session, *, allow_fresh_retry: bool) -> _PreparedMove | None:
             repository = GameRepository(session)
             replay, created = self._claim(repository, request, owner_key, game_id)
+            if not created:
+                if is_stored_revision_conflict(replay):
+                    return _PreparedMove(revision_conflict=True)
+                if replay.response_payload is not None:
+                    return _PreparedMove(terminal_result=TurnResult.from_payload(replay.response_payload))
+                if allow_fresh_retry:
+                    # A duplicate Transaction A that lost the insert race may hold a
+                    # REPEATABLE READ snapshot predating the winner's commit; reopen
+                    # a fresh transaction so `games`, `game_moves`, and
+                    # `pending_engine_turns` all reflect what the winner committed.
+                    return None
             state = repository.load(game_id, owner_key, for_update=expected_revision is not None and created)
-            if not created and replay.response_payload is not None:
-                return _PreparedMove(state=state, terminal_result=TurnResult.from_payload(replay.response_payload))
 
             if created and expected_revision is not None and state.revision != expected_revision:
-                raise RevisionConflictError(
-                    f"game {game_id} is at revision {state.revision}, expected {expected_revision}"
-                )
+                # Persist the conflict verdict on this replay key so an identical
+                # redelivery replays the rejection instead of committing the move.
+                repository.store_response(replay, _REVISION_CONFLICT_PAYLOAD, game_id)
+                return _PreparedMove(state=state, revision_conflict=True)
 
             # Which ply the optional observer is owed. Re-observation is safe:
             # checkpoints are idempotent, and a retry may be the first request
@@ -591,12 +613,22 @@ class GameService:
                 observed=observed,
             )
 
-        prepared = await run_transaction(self._session_factory, prepare)
+        prepared = await run_transaction(
+            self._session_factory, lambda session: prepare(session, allow_fresh_retry=True)
+        )
+        if prepared is None:
+            prepared = await run_transaction(
+                self._session_factory, lambda session: prepare(session, allow_fresh_retry=False)
+            )
+        assert prepared is not None
+        if prepared.revision_conflict:
+            raise RevisionConflictError(f"game {game_id} changed before move {move_uci} could be applied")
         if prepared.terminal_result is not None:
-            if prepared.player_move is not None and prepared.observed is not None:
+            if prepared.state is not None and prepared.player_move is not None and prepared.observed is not None:
                 self._schedule_observe(owner_key, prepared.state, prepared.observed, prepared.player_move)
                 await asyncio.sleep(0)
             return prepared.terminal_result
+        assert prepared.state is not None
         if prepared.player_move is not None and prepared.observed is not None:
             self._schedule_observe(owner_key, prepared.state, prepared.observed, prepared.player_move)
         result = await self._play_engine_move(
@@ -887,6 +919,16 @@ class GameService:
         """Indexes of player moves; an undo keeps the prefix before its target."""
         player_moves_first = state.player_color.to_chess() == chess.Board(state.initial_fen).turn
         return tuple(ply for ply in range(len(state.moves)) if ((ply % 2 == 0) is player_moves_first))
+
+
+def is_stored_revision_conflict(replay: RequestReplayRow) -> bool:
+    if replay.response_payload is None:
+        return False
+    try:
+        payload = json.loads(replay.response_payload)
+    except (TypeError, json.JSONDecodeError):
+        return False
+    return isinstance(payload, dict) and payload.get("kind") == _REVISION_CONFLICT_KIND
 
 
 def stored_level_change(replay: RequestReplayRow) -> LevelChange | None:

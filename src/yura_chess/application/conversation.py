@@ -41,6 +41,7 @@ from yura_chess.application.game_service import (
     LevelChangeStatus,
     MoveSearch,
     RequestContext,
+    is_stored_revision_conflict,
     stored_level_change,
 )
 from yura_chess.application.puzzle_service import OpenPuzzle, PuzzleReply, PuzzleService, stored_puzzle_reply
@@ -87,7 +88,7 @@ from yura_chess.presentation.response_composer import (
 )
 from yura_chess.settings import Settings
 from yura_chess.storage.database import run_transaction
-from yura_chess.storage.game_repository import GameRepository
+from yura_chess.storage.game_repository import GameRepository, RevisionConflictError
 from yura_chess.storage.preferences_repository import PreferencesRepository
 from yura_chess.storage.review_repository import ReviewRepository
 from yura_chess.storage.transcript_repository import TranscriptRepository
@@ -269,9 +270,10 @@ class ChessEngine(MoveSearch, PositionSearch, Protocol):
 class _InitialContext:
     preferences: PlayerPreferences
     request_seen: bool
+    replayed_conflict: bool = False
     replayed_puzzle: PuzzleReply | None = None
     replayed_level: LevelChange | None = None
-    replayed_branch: tuple[GameState, Speech] | None = None
+    replayed_branch: tuple[TurnResult, Speech] | None = None
     replayed_turn: TurnResult | None = None
     resume_game: GameState | None = None
 
@@ -318,6 +320,8 @@ class ConversationService:
         prior_state = state or ConversationState()
         initial = await self._load_initial_context(owner_key, request)
         preferences = initial.preferences
+        if initial.replayed_conflict:
+            raise RevisionConflictError("replayed stale revision conflict")
         if initial.replayed_puzzle is not None:
             replayed_puzzle = initial.replayed_puzzle
             replay_state = replace(
@@ -354,9 +358,9 @@ class ConversationService:
                 ),
             )
         elif initial.replayed_branch is not None:
-            branch, speech = initial.replayed_branch
+            branch_turn, speech = initial.replayed_branch
             replay_state = replace(
-                self._with_game(prior_state, branch),
+                self._state_from_turn(prior_state, branch_turn),
                 last_heard=route(utterance).normalized.text or prior_state.last_heard,
                 clarification=None,
                 position_page=0,
@@ -369,7 +373,7 @@ class ConversationService:
             reply = ConversationReply(
                 speech,
                 replay_state,
-                turn=TurnResult.from_state(branch, TurnStatus.OK),
+                turn=branch_turn,
                 preferences=preferences,
                 sound=SoundEvent.START,
             )
@@ -424,6 +428,8 @@ class ConversationService:
             )
             if replay is None:
                 return _InitialContext(preferences=preferences, request_seen=False)
+            if is_stored_revision_conflict(replay):
+                return _InitialContext(preferences=preferences, request_seen=True, replayed_conflict=True)
             puzzle_reply = stored_puzzle_reply(replay)
             if puzzle_reply is not None:
                 return _InitialContext(preferences=preferences, request_seen=True, replayed_puzzle=puzzle_reply)
@@ -432,12 +438,10 @@ class ConversationService:
                 return _InitialContext(preferences=preferences, request_seen=True, replayed_level=level_change)
             branch_reply = stored_review_branch(replay)
             if branch_reply is not None:
-                branch_id, branch_speech = branch_reply
-                branch_state = repository.load(branch_id, owner_key)
                 return _InitialContext(
                     preferences=preferences,
                     request_seen=True,
-                    replayed_branch=(branch_state, branch_speech),
+                    replayed_branch=branch_reply,
                 )
             if replay.alice_response_payload is None:
                 if replay.response_payload is not None:
@@ -995,20 +999,19 @@ class ConversationService:
             if confirmed.kind is CommandKind.REVIEW:
                 base = await self._reviewable(owner_key, game)
                 if base is not None:
-                    branch_id, speech = await self._review.start_branch(
+                    branch_turn, speech = await self._review.start_branch_turn(
                         owner_key,
                         base,
                         request=request,
                         deadline=deadline,
                         allow_background=request.traffic_source != "test",
                     )
-                    branch = await self._load(owner_key, branch_id) if branch_id is not None else None
                     return ConversationReply(
                         speech,
-                        self._with_game(next_state, branch) if branch is not None else next_state,
-                        turn=TurnResult.from_state(branch, TurnStatus.OK) if branch is not None else None,
-                        preferences=preferences if branch is not None else None,
-                        sound=SoundEvent.START if branch is not None else None,
+                        self._state_from_turn(next_state, branch_turn) if branch_turn is not None else next_state,
+                        turn=branch_turn,
+                        preferences=preferences if branch_turn is not None else None,
+                        sound=SoundEvent.START if branch_turn is not None else None,
                     )
             if confirmed.kind is CommandKind.EXIT_CONFIRM:
                 saved = " Партия сохранена." if game is not None and game.status is GameStatus.ACTIVE else ""

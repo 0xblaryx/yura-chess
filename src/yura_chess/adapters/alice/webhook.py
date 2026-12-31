@@ -297,7 +297,7 @@ async def _handle(
         PuzzleAttemptRevisionConflictError,
     ):
         logger.info("concurrent alice request lost an optimistic-lock race")
-        return _plain(payload, "Позиция уже изменилась. Повторите команду, пожалуйста."), None, None, None
+        return _plain(payload, "Позиция уже изменилась. Повторите команду, пожалуйста."), None, owner, context
     except LookupError:
         # A foreign or stale game_id must not reveal whether that game exists.
         reply = await conversation.handle(owner, "", context, ConversationState())

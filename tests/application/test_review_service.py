@@ -1170,10 +1170,13 @@ async def test_review_precomputer_coordinates_with_foreground_and_skips_test_tra
         def end_foreground(self, owner_key: str, game_id: str) -> None:
             pass
 
+        def ply_version(self, owner_key: str, game_id: str) -> int:
+            return 0
+
         def begin_ply(self, owner_key: str, game_id: str, ply: int) -> asyncio.Event | None:
             return None
 
-        def end_ply(self, owner_key: str, game_id: str, ply: int) -> None:
+        def end_ply(self, owner_key: str, game_id: str, ply: int, *, saved: bool = False) -> None:
             pass
 
     busy_engine = FakeEngine(analysis_error=EngineUnavailableError("busy"))

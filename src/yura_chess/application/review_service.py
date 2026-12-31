@@ -42,7 +42,7 @@ from yura_chess.domain.analysis import (
     terminal_score_after_move,
 )
 from yura_chess.domain.game import GameMode, GameState, PlayerColor
-from yura_chess.domain.results import GameEnd, final_outcome
+from yura_chess.domain.results import GameEnd, TurnResult, TurnStatus, final_outcome
 from yura_chess.domain.review import GameReview, ReviewSection
 from yura_chess.engine.stockfish import EngineSearchTimeoutError, EngineUnavailableError
 from yura_chess.presentation import pgn
@@ -96,9 +96,11 @@ class ReviewPrecomputeCoordinator(Protocol):
 
     def end_foreground(self, owner_key: str, game_id: str) -> None: ...
 
+    def ply_version(self, owner_key: str, game_id: str) -> int: ...
+
     def begin_ply(self, owner_key: str, game_id: str, ply: int) -> asyncio.Event | None: ...
 
-    def end_ply(self, owner_key: str, game_id: str, ply: int) -> None: ...
+    def end_ply(self, owner_key: str, game_id: str, ply: int, *, saved: bool = False) -> None: ...
 
 
 class ReviewService:
@@ -254,6 +256,25 @@ class ReviewService:
         supplied, the replay key is claimed atomically with the new game so a
         timed-out or retried confirmation never creates a duplicate branch.
         """
+        turn, speech = await self.start_branch_turn(
+            owner_key,
+            game,
+            request=request,
+            deadline=deadline,
+            allow_background=allow_background,
+        )
+        return (turn.game_id if turn is not None else None), speech
+
+    async def start_branch_turn(
+        self,
+        owner_key: str,
+        game: GameState,
+        request: RequestContext | None = None,
+        *,
+        deadline: float | None = None,
+        allow_background: bool = True,
+    ) -> tuple[TurnResult | None, Speech]:
+        """Open a training branch and return its immutable opening turn snapshot."""
         if request is not None:
             existing = await run_transaction(
                 self._session_factory,
@@ -278,7 +299,7 @@ class ReviewService:
             f"Вы играете {side}. Скажите «какая позиция» или назовите ход."
         )
 
-        def create_branch(session: Session) -> tuple[str, Speech]:
+        def create_branch(session: Session) -> tuple[TurnResult, Speech]:
             repository = GameRepository(session)
             replay: RequestReplayRow | None = None
             if request is not None:
@@ -296,7 +317,8 @@ class ReviewService:
                     if stored is not None:
                         return stored
                     if replay.game_id is not None:
-                        return replay.game_id, speech
+                        loaded = repository.load(replay.game_id, owner_key)
+                        return TurnResult.from_state(loaded, TurnStatus.OK), speech
             engine = select_game_engine(session, owner_key, game.engine)
             branch = repository.create_game(
                 owner_key,
@@ -305,9 +327,10 @@ class ReviewService:
                 initial_fen=board.fen(),
                 mode=GameMode.TRAINING,
             )
+            turn = TurnResult.from_state(branch, TurnStatus.OK)
             if replay is not None:
-                repository.store_response(replay, _branch_payload(branch.id, speech.text), branch.id)
-            return branch.id, speech
+                repository.store_response(replay, _branch_payload(branch, speech.text), branch.id)
+            return turn, speech
 
         return await run_transaction(self._session_factory, create_branch, retry_deadlock=True)
 
@@ -461,6 +484,7 @@ class ReviewService:
             self._precomputer.begin_foreground(owner_key, game.id)
         try:
             expected_hashes = player_position_hashes(game)
+            seen_version = self._precomputer.ply_version(owner_key, game.id) if self._precomputer is not None else 0
             stored = await run_transaction(
                 self._session_factory,
                 lambda session: AnalysisRepository(session).list_for_game(game.id, owner_key),
@@ -472,19 +496,12 @@ class ReviewService:
             }
             best_moves: dict[int, str] = {}
             missing = [ply for ply in expected_hashes if ply not in known]
-            waited_for_peer = False
             for ply in missing[:PLIES_PER_REQUEST]:
                 if latest_search_start is not None and monotonic() >= latest_search_start:
                     return known, False, best_moves
                 if self._precomputer is not None:
-                    if waited_for_peer:
-                        cached = await self._find_checkpoint(owner_key, game.id, ply)
-                        if cached is not None and cached.position_hash == expected_hashes[ply]:
-                            known[ply] = cached
-                            continue
                     existing = self._precomputer.begin_ply(owner_key, game.id, ply)
                     if existing is not None:
-                        waited_for_peer = True
                         wait_limit = _FOREGROUND_WAIT_LIMIT_SECONDS
                         if latest_search_start is not None:
                             wait_limit = min(wait_limit, latest_search_start - monotonic())
@@ -503,10 +520,24 @@ class ReviewService:
                             return known, False, best_moves
                         if self._precomputer.begin_ply(owner_key, game.id, ply) is not None:
                             return known, False, best_moves
+                    saved = False
+                    reused_cached = False
+                    version_before = self._precomputer.ply_version(owner_key, game.id)
                     try:
-                        result = await self._value_ply(owner_key, game, ply, latest_search_start)
+                        if version_before != seen_version:
+                            cached = await self._find_checkpoint(owner_key, game.id, ply)
+                            if cached is not None and cached.position_hash == expected_hashes[ply]:
+                                known[ply] = cached
+                                reused_cached = True
+                        if not reused_cached:
+                            result = await self._value_ply(owner_key, game, ply, latest_search_start)
+                            saved = result is not None
                     finally:
-                        self._precomputer.end_ply(owner_key, game.id, ply)
+                        self._precomputer.end_ply(owner_key, game.id, ply, saved=saved)
+                    if saved and version_before == seen_version:
+                        seen_version += 1
+                    if reused_cached:
+                        continue
                 else:
                     result = await self._value_ply(owner_key, game, ply, latest_search_start)
                 if result is None:
@@ -792,15 +823,16 @@ def _result_text(game: GameState) -> str:
     return "Вы выиграли." if outcome.winner is game.player_color else "Вы проиграли."
 
 
-def _branch_payload(game_id: str, text: str) -> str:
+def _branch_payload(branch: GameState, text: str) -> str:
+    turn = TurnResult.from_state(branch, TurnStatus.OK)
     return json.dumps(
-        {"kind": _BRANCH_REPLY_KIND, "game_id": game_id, "text": text},
+        {"kind": _BRANCH_REPLY_KIND, "game_id": branch.id, "text": text, "turn": turn.to_payload()},
         ensure_ascii=False,
         separators=(",", ":"),
     )
 
 
-def stored_review_branch(replay: RequestReplayRow) -> tuple[str, Speech] | None:
+def stored_review_branch(replay: RequestReplayRow) -> tuple[TurnResult, Speech] | None:
     if replay.response_payload is None:
         return None
     try:
@@ -809,14 +841,17 @@ def stored_review_branch(replay: RequestReplayRow) -> tuple[str, Speech] | None:
         return None
     if not isinstance(payload, dict) or payload.get("kind") != _BRANCH_REPLY_KIND:
         return None
-    game_id = payload.get("game_id")
+    turn_raw = payload.get("turn")
     text = payload.get("text")
-    if not isinstance(game_id, str) or not game_id or not isinstance(text, str):
+    if not isinstance(turn_raw, str) or not isinstance(text, str):
         return None
-    return game_id, Speech.of(text)
+    try:
+        return TurnResult.from_payload(turn_raw), Speech.of(text)
+    except (TypeError, ValueError, KeyError, json.JSONDecodeError):
+        return None
 
 
-def _load_stored_branch(session: Session, owner_key: str, request: RequestContext) -> tuple[str, Speech] | None:
+def _load_stored_branch(session: Session, owner_key: str, request: RequestContext) -> tuple[TurnResult, Speech] | None:
     replay = GameRepository(session).get_request_replay(
         request.skill_id,
         request.session_id,

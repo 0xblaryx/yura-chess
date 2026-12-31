@@ -99,6 +99,7 @@ class ReviewPrecomputer:
         self._active_jobs: dict[tuple[str, str], _ReviewJob] = {}
         self._foreground_counts: dict[tuple[str, str], int] = {}
         self._active_plies: dict[tuple[str, str], dict[int, asyncio.Event]] = {}
+        self._ply_versions: dict[tuple[str, str], int] = {}
         self._wakeup = asyncio.Event()
         self._stop_event = asyncio.Event()
         self._running = False
@@ -198,11 +199,16 @@ class ReviewPrecomputer:
         remaining = self._foreground_counts.get(key, 0) - 1
         if remaining <= 0:
             self._foreground_counts.pop(key, None)
+            self._prune_ply_version(key)
         else:
             self._foreground_counts[key] = remaining
 
     def is_foreground_active(self, key: tuple[str, str]) -> bool:
         return self._foreground_counts.get(key, 0) > 0
+
+    def ply_version(self, owner_key: str, game_id: str) -> int:
+        """Monotonic counter bumped whenever any worker persists a ply for this game."""
+        return self._ply_versions.get((owner_key, game_id), 0)
 
     def begin_ply(self, owner_key: str, game_id: str, ply: int) -> asyncio.Event | None:
         """Claim one ply for valuation, or return the event of an active peer valuing it."""
@@ -214,17 +220,25 @@ class ReviewPrecomputer:
         per_game[ply] = asyncio.Event()
         return None
 
-    def end_ply(self, owner_key: str, game_id: str, ply: int) -> None:
+    def end_ply(self, owner_key: str, game_id: str, ply: int, *, saved: bool = False) -> None:
         """Release a claimed ply and wake any waiters."""
         key = (owner_key, game_id)
+        if saved:
+            self._ply_versions[key] = self._ply_versions.get(key, 0) + 1
         per_game = self._active_plies.get(key)
         if per_game is None:
+            self._prune_ply_version(key)
             return
         event = per_game.pop(ply, None)
         if not per_game:
             self._active_plies.pop(key, None)
         if event is not None:
             event.set()
+        self._prune_ply_version(key)
+
+    def _prune_ply_version(self, key: tuple[str, str]) -> None:
+        if key not in self._foreground_counts and key not in self._active_plies and key not in self._active_jobs:
+            self._ply_versions.pop(key, None)
 
     def _is_expired(self, job: _ReviewJob) -> bool:
         return monotonic() - job.enqueued_at >= self._job_ttl_seconds
@@ -345,13 +359,15 @@ class ReviewPrecomputer:
                     return "paused", valued
                 if self.begin_ply(job.owner_key, job.game_id, ply) is not None:
                     return "paused", valued
+                saved = False
                 try:
                     status = await self._value_one_ply(job, game, ply)
+                    saved = status == "saved"
                 except Exception:  # noqa: BLE001 - keep the worker healthy across unexpected errors
                     logger.warning("background review valuation failed", exc_info=True)
                     return "invalid", valued
                 finally:
-                    self.end_ply(job.owner_key, job.game_id, ply)
+                    self.end_ply(job.owner_key, job.game_id, ply, saved=saved)
                 if status == "busy":
                     return "busy", valued
                 if status == "paused":

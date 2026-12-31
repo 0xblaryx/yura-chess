@@ -26,14 +26,15 @@ _DEFAULT_DB_THREAD_LIMIT = 10
 _DB_LIMITERS: WeakKeyDictionary[asyncio.AbstractEventLoop, anyio.CapacityLimiter] = WeakKeyDictionary()
 
 
-def database_thread_limiter(session_factory: sessionmaker[Session]) -> anyio.CapacityLimiter:
+def database_thread_limiter(session_factory: sessionmaker[Session] | None = None) -> anyio.CapacityLimiter:
     """Return a DB-only capacity limiter isolated from Stockfish's default threadpool."""
     loop = asyncio.get_running_loop()
     limiter = _DB_LIMITERS.get(loop)
     if limiter is not None:
         return limiter
     capacity = _DEFAULT_DB_THREAD_LIMIT
-    bind = session_factory.kw.get("bind")
+    kw = getattr(session_factory, "kw", None)
+    bind = kw.get("bind") if isinstance(kw, dict) else None
     pool = getattr(bind, "pool", None)
     size_fn = getattr(pool, "size", None)
     max_overflow = getattr(pool, "_max_overflow", None)

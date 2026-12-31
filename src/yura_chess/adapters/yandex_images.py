@@ -19,10 +19,11 @@ from datetime import datetime, timedelta
 from threading import Lock
 from urllib.parse import quote
 
+import anyio
 from sqlalchemy.orm import Session, sessionmaker
-from starlette.concurrency import run_in_threadpool
 
 from yura_chess.settings import Settings
+from yura_chess.storage.database import database_thread_limiter
 from yura_chess.storage.models import BoardImageCacheRow
 
 logger = logging.getLogger(__name__)
@@ -222,13 +223,14 @@ class BoardImageService:
         if not self._settings.board_image_enabled:
             return None
         now = datetime.now()
-        cached = await run_in_threadpool(self._lookup, position_hash, now)
+        limiter = database_thread_limiter(self._session_factory)
+        cached = await anyio.to_thread.run_sync(self._lookup, position_hash, now, limiter=limiter)
         if cached is not None:
             return cached
         if budget_seconds < self._settings.image_upload_timeout_seconds:
             # Not enough of the webhook budget left to risk an upload.
             return None
-        return await run_in_threadpool(self._upload_if_allowed, position_hash, render, now)
+        return await anyio.to_thread.run_sync(self._upload_if_allowed, position_hash, render, now, limiter=limiter)
 
     def maintain_cache(self) -> list[str]:
         """Delete remote LRU images first, then forget their local mappings.
