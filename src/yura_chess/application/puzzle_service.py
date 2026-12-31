@@ -47,7 +47,7 @@ from yura_chess.presentation.move_speech import PIECE_NAMES, SoundEvent, Speech,
 from yura_chess.presentation.player_stats import solved_text, streak_text
 from yura_chess.presentation.position_speech import read_board
 from yura_chess.presentation.russian import plural_form
-from yura_chess.storage.database import run_transaction_with_deadlock_retry, session_scope
+from yura_chess.storage.database import run_transaction
 from yura_chess.storage.game_repository import GameRepository
 from yura_chess.storage.models import RequestReplayRow
 from yura_chess.storage.puzzle_repository import PuzzleRepository
@@ -191,19 +191,24 @@ class PuzzleService:
         self._session_factory = session_factory
         self._random = random_source or random.Random()
 
-    def personal_stats(self, owner_key: str) -> tuple[int, int]:
+    async def personal_stats(self, owner_key: str) -> tuple[int, int]:
         """Return distinct solved positions and the current daily streak."""
-        with session_scope(self._session_factory) as session:
+
+        def load(session: Session) -> tuple[int, int]:
             repository = PuzzleRepository(session)
             return repository.solved_count(owner_key), _current_streak(repository, owner_key, _moscow_day())
 
-    def has_any_attempt(self, owner_key: str) -> bool:
-        with session_scope(self._session_factory) as session:
-            return PuzzleRepository(session).has_any_attempt(owner_key)
+        return await run_transaction(self._session_factory, load)
 
-    def daily_nudge_state(self, owner_key: str) -> tuple[bool, int]:
+    async def has_any_attempt(self, owner_key: str) -> bool:
+        return await run_transaction(
+            self._session_factory, lambda session: PuzzleRepository(session).has_any_attempt(owner_key)
+        )
+
+    async def daily_nudge_state(self, owner_key: str) -> tuple[bool, int]:
         """Return ``(finished_today, live_streak)`` for a single Moscow date."""
-        with session_scope(self._session_factory) as session:
+
+        def load(session: Session) -> tuple[bool, int]:
             repository = PuzzleRepository(session)
             today = _moscow_day()
             current = repository.find_attempt(owner_key, _daily_key(today))
@@ -214,17 +219,20 @@ class PuzzleService:
             streak = 0 if finished else _current_streak(repository, owner_key, today)
             return finished, streak
 
+        return await run_transaction(self._session_factory, load)
+
     @staticmethod
     def today_daily_target() -> tuple[date, str]:
         today = _moscow_day()
         return today, _daily_key(today)
 
-    def find_open(self, owner_key: str) -> OpenPuzzle | None:
-        return self.find_for_turn(owner_key)[0]
+    async def find_open(self, owner_key: str) -> OpenPuzzle | None:
+        return (await self.find_for_turn(owner_key))[0]
 
-    def find_for_turn(self, owner_key: str) -> tuple[OpenPuzzle | None, bool]:
+    async def find_for_turn(self, owner_key: str) -> tuple[OpenPuzzle | None, bool]:
         """Signal expiration so a late puzzle move cannot land on the player's game."""
-        with session_scope(self._session_factory) as session:
+
+        def load(session: Session) -> tuple[OpenPuzzle | None, bool]:
             repository = PuzzleRepository(session)
             attempt = repository.find_active_attempt(owner_key)
             opened = _open_attempt(attempt) if attempt else None
@@ -234,9 +242,12 @@ class PuzzleService:
                 self._close(repository, opened.attempt, showed_solution=False, counted=False)
             return None, True
 
-    def replayed_response(self, owner_key: str, context: RequestContext) -> PuzzleReply | None:
+        return await run_transaction(self._session_factory, load)
+
+    async def replayed_response(self, owner_key: str, context: RequestContext) -> PuzzleReply | None:
         """Return an exact stored puzzle answer before routing can reinterpret it."""
-        with session_scope(self._session_factory) as session:
+
+        def load(session: Session) -> PuzzleReply | None:
             replay = GameRepository(session).get_request_replay(
                 context.skill_id,
                 context.session_id,
@@ -244,9 +255,11 @@ class PuzzleService:
                 context.fingerprint,
                 owner_key,
             )
-            return _stored_reply(replay) if replay is not None else None
+            return stored_puzzle_reply(replay) if replay is not None else None
 
-    def answer(
+        return await run_transaction(self._session_factory, load)
+
+    async def answer(
         self,
         owner_key: str,
         request: PuzzleRequest,
@@ -267,11 +280,12 @@ class PuzzleService:
             if open_puzzle is None:
                 return PuzzleReply(Speech.of("Сейчас нет задачи. Скажите «решить задачу»."), active=False)
             if request.question is PuzzleQuestion.HINT:
-                return self.hint(owner_key, open_puzzle, context)
+                return await self.hint(owner_key, open_puzzle, context)
             return self.present(open_puzzle, lead="Повторяю. ")
-        return run_transaction_with_deadlock_retry(
+        return await run_transaction(
             self._session_factory,
             lambda session: self._answer_in_transaction(session, owner_key, request, context, open_puzzle),
+            retry_deadlock=True,
         )
 
     def _answer_in_transaction(
@@ -285,7 +299,7 @@ class PuzzleService:
         games = GameRepository(session)
         replay, created = self._claim(games, owner_key, context)
         if not created:
-            return _stored_reply(replay) or self._replayed(owner_key, PuzzleRepository(session))
+            return stored_puzzle_reply(replay) or self._replayed(owner_key, PuzzleRepository(session))
         puzzles = PuzzleRepository(session)
         if open_puzzle and open_puzzle.expired() and request.question is PuzzleQuestion.SOLUTION:
             return self._finalize(games, replay, PuzzleReply(_EXPIRED, active=False))
@@ -320,13 +334,16 @@ class PuzzleService:
             reply = self._select(owner_key, puzzles, request, open_puzzle)
         return self._finalize(games, replay, reply)
 
-    def play(self, owner_key: str, open_puzzle: OpenPuzzle, move_uci: str, context: RequestContext) -> PuzzleReply:
+    async def play(
+        self, owner_key: str, open_puzzle: OpenPuzzle, move_uci: str, context: RequestContext
+    ) -> PuzzleReply:
         """Judge one move against the recorded line; a wrong move is not played."""
-        with session_scope(self._session_factory) as session:
+
+        def apply(session: Session) -> PuzzleReply:
             games = GameRepository(session)
             replay, created = self._claim(games, owner_key, context)
             if not created:
-                return _stored_reply(replay) or self._replayed(owner_key, PuzzleRepository(session))
+                return stored_puzzle_reply(replay) or self._replayed(owner_key, PuzzleRepository(session))
             puzzles = PuzzleRepository(session)
             if open_puzzle.expired():
                 return self._finalize(games, replay, PuzzleReply(_EXPIRED, active=False))
@@ -358,13 +375,16 @@ class PuzzleService:
                 reply = self._accept(puzzles, open_puzzle, board, move)
             return self._finalize(games, replay, reply)
 
-    def hint(self, owner_key: str, open_puzzle: OpenPuzzle, context: RequestContext) -> PuzzleReply:
+        return await run_transaction(self._session_factory, apply)
+
+    async def hint(self, owner_key: str, open_puzzle: OpenPuzzle, context: RequestContext) -> PuzzleReply:
         """Daily puzzles skip the theme hint because their goal is already known."""
-        with session_scope(self._session_factory) as session:
+
+        def apply(session: Session) -> PuzzleReply:
             games = GameRepository(session)
             replay, created = self._claim(games, owner_key, context)
             if not created:
-                return _stored_reply(replay) or self._replayed(owner_key, PuzzleRepository(session))
+                return stored_puzzle_reply(replay) or self._replayed(owner_key, PuzzleRepository(session))
             puzzles = PuzzleRepository(session)
             attempt = open_puzzle.attempt
             if open_puzzle.expired():
@@ -388,12 +408,17 @@ class PuzzleService:
             )
             return self._finalize(games, replay, reply)
 
-    def abandon(self, owner_key: str, open_puzzle: OpenPuzzle) -> None:
+        return await run_transaction(self._session_factory, apply)
+
+    async def abandon(self, owner_key: str, open_puzzle: OpenPuzzle) -> None:
         """Leave the puzzle behind because the player asked for a game instead."""
-        with session_scope(self._session_factory) as session:
+
+        def apply(session: Session) -> None:
             repository = PuzzleRepository(session)
             if repository.is_current(owner_key, open_puzzle.attempt):
                 self._close(repository, open_puzzle.attempt, showed_solution=False)
+
+        await run_transaction(self._session_factory, apply)
 
     @staticmethod
     def resume_prompt(open_puzzle: OpenPuzzle) -> Speech:
@@ -406,9 +431,11 @@ class PuzzleService:
             return Speech.of("Продолжить повтор задачи дня без зачёта?")
         return Speech.of(f"У вас есть нерешённая задача. Ход {side}. Продолжим?")
 
-    def daily_retry(self, owner_key: str) -> tuple[PendingPuzzleAction, Speech] | None:
-        with session_scope(self._session_factory) as session:
-            attempt = PuzzleRepository(session).find_attempt(owner_key, _daily_key(_moscow_day()))
+    async def daily_retry(self, owner_key: str) -> tuple[PendingPuzzleAction, Speech] | None:
+        attempt = await run_transaction(
+            self._session_factory,
+            lambda session: PuzzleRepository(session).find_attempt(owner_key, _daily_key(_moscow_day())),
+        )
         if attempt is None or attempt.status not in {PuzzleAttemptStatus.FAILED, PuzzleAttemptStatus.SOLVED}:
             return None
         prompt = (
@@ -418,9 +445,11 @@ class PuzzleService:
         )
         return PendingPuzzleAction(PuzzleQuestion.DAILY, attempt.puzzle_id, attempt.revision), Speech.of(prompt)
 
-    def help_warning(self, open_puzzle: OpenPuzzle, question: PuzzleQuestion) -> Speech:
-        with session_scope(self._session_factory) as session:
-            days = _previous_streak(PuzzleRepository(session), open_puzzle.attempt.owner_key, _moscow_day())
+    async def help_warning(self, open_puzzle: OpenPuzzle, question: PuzzleQuestion) -> Speech:
+        days = await run_transaction(
+            self._session_factory,
+            lambda session: _previous_streak(PuzzleRepository(session), open_puzzle.attempt.owner_key, _moscow_day()),
+        )
         hint = question is PuzzleQuestion.HINT
         prompt = "Подсказать?" if hint else "Показать решение?"
         if days:
@@ -711,7 +740,7 @@ def _reply_payload(reply: PuzzleReply) -> str:
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
-def _stored_reply(replay: RequestReplayRow) -> PuzzleReply | None:
+def stored_puzzle_reply(replay: RequestReplayRow) -> PuzzleReply | None:
     if replay.response_payload is None:
         return None
     try:

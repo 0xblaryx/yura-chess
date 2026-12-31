@@ -156,7 +156,7 @@ async def test_skill_launch_preserves_the_current_context_and_replays_without_mu
     with session_scope(session_factory) as session:
         before = GameRepository(session).load(state.game_id, OWNER) if state.game_id is not None else None
         games_before = session.scalar(select(func.count()).select_from(GameRow))
-    puzzle_before = PuzzleService(session_factory).find_open(OWNER)
+    puzzle_before = await PuzzleService(session_factory).find_open(OWNER)
     searches_before = tuple(engine.skill_levels)
     request = context(10)
 
@@ -169,7 +169,7 @@ async def test_skill_launch_preserves_the_current_context_and_replays_without_mu
     assert reply.state == replace(state, last_reply=reply.state.last_reply, stuck_turns=0)
     assert replayed == reply
     assert tuple(engine.skill_levels) == searches_before
-    assert PuzzleService(session_factory).find_open(OWNER) == puzzle_before
+    assert await PuzzleService(session_factory).find_open(OWNER) == puzzle_before
     with session_scope(session_factory) as session:
         after = GameRepository(session).load(state.game_id, OWNER) if state.game_id is not None else None
         assert after == before
@@ -216,7 +216,7 @@ async def test_back_names_explicit_choices_and_replays_without_mutation(
     with session_scope(session_factory) as session:
         before = GameRepository(session).load(state.game_id, OWNER) if state.game_id is not None else None
         games_before = session.scalar(select(func.count()).select_from(GameRow))
-    puzzle_before = PuzzleService(session_factory).find_open(OWNER)
+    puzzle_before = await PuzzleService(session_factory).find_open(OWNER)
     searches_before = tuple(engine.skill_levels)
 
     reply = await conversation.handle(OWNER, "назад", context(10), state)
@@ -227,7 +227,7 @@ async def test_back_names_explicit_choices_and_replays_without_mutation(
     assert reply.turn is None
     assert replayed == reply
     assert not reply.end_session
-    assert PuzzleService(session_factory).find_open(OWNER) == puzzle_before
+    assert await PuzzleService(session_factory).find_open(OWNER) == puzzle_before
     assert tuple(engine.skill_levels) == searches_before
     with session_scope(session_factory) as session:
         after = GameRepository(session).load(state.game_id, OWNER) if state.game_id is not None else None
@@ -676,12 +676,12 @@ async def test_last_move_repeat_inside_a_puzzle_keeps_the_attempt_unchanged(
 ) -> None:
     conversation = subject(session_factory, offline_settings)
     offered = await conversation.handle(OWNER, "дай задачу", context(1, new=True))
-    before = PuzzleService(session_factory).find_open(OWNER)
+    before = await PuzzleService(session_factory).find_open(OWNER)
     assert before is not None
 
     reply = await conversation.handle(OWNER, "повторите ход", context(2), offered.state)
 
-    after = PuzzleService(session_factory).find_open(OWNER)
+    after = await PuzzleService(session_factory).find_open(OWNER)
     assert after is not None
     assert "ход" in reply.speech.text.lower()
     assert after.attempt == before.attempt
@@ -1376,7 +1376,7 @@ async def test_repeat_again_preserves_the_current_conversation(
     for step, utterance in enumerate(setup, start=1):
         state = (await conversation.handle(OWNER, utterance, context(step), state)).state
     puzzles = PuzzleService(session_factory)
-    puzzle_before = puzzles.find_open(OWNER)
+    puzzle_before = await puzzles.find_open(OWNER)
     if setup == ("новая игра", "сдаюсь"):
         assert state.pending_action is not None
     elif setup == ("все команды", "дальше"):
@@ -1391,7 +1391,7 @@ async def test_repeat_again_preserves_the_current_conversation(
     assert repeated.speech.text == (state.last_reply or "Пока нечего повторять.")
     assert repeated.state == state
     assert replayed == repeated
-    assert puzzles.find_open(OWNER) == puzzle_before
+    assert await puzzles.find_open(OWNER) == puzzle_before
 
 
 @pytest.mark.parametrize("utterance", ["помощь", "что ты умеешь"])
@@ -1466,7 +1466,7 @@ async def test_puzzle_request_replaces_the_resume_confirmation(
 
     assert "Скажите «да» или «нет»" not in reply.speech.text
     assert reply.state.pending_action is None
-    assert PuzzleService(session_factory).find_open(OWNER) is not None
+    assert await PuzzleService(session_factory).find_open(OWNER) is not None
 
 
 async def test_exit_replaces_the_resume_confirmation_without_changing_the_game(
@@ -1513,16 +1513,16 @@ async def test_bare_dont_know_reveals_the_solution_only_inside_a_puzzle(
 
     asked = await conversation.handle(OWNER, "не знаю", context(2), offered.state)
     assert asked.speech.text == "Показать решение задачи? Скажите «да» или «нет»."
-    assert PuzzleService(session_factory).find_open(OWNER) is not None
+    assert await PuzzleService(session_factory).find_open(OWNER) is not None
 
     declined = await conversation.handle(OWNER, "нет", context(3), asked.state)
     assert declined.speech.text == "Хорошо. Ваш ход."
-    assert PuzzleService(session_factory).find_open(OWNER) is not None
+    assert await PuzzleService(session_factory).find_open(OWNER) is not None
 
     asked_again = await conversation.handle(OWNER, "не знаю", context(4), declined.state)
     solved = await conversation.handle(OWNER, "да", context(5), asked_again.state)
     assert solved.speech.text.startswith("Решение:")
-    assert PuzzleService(session_factory).find_open(OWNER) is None
+    assert await PuzzleService(session_factory).find_open(OWNER) is None
 
 
 async def test_resign_and_answer_requests_inside_puzzle_never_resign_the_game(
@@ -1542,11 +1542,11 @@ async def test_resign_and_answer_requests_inside_puzzle_never_resign_the_game(
 
     declined = await conversation.handle(OWNER, "нет", context(4), asked.state)
     assert declined.speech.text == "Хорошо. Ваш ход."
-    assert PuzzleService(session_factory).find_open(OWNER) is not None
+    assert await PuzzleService(session_factory).find_open(OWNER) is not None
 
     shown = await conversation.handle(OWNER, "покажи ответ", context(5), declined.state)
     assert shown.speech.text.startswith("Решение:")
-    assert PuzzleService(session_factory).find_open(OWNER) is None
+    assert await PuzzleService(session_factory).find_open(OWNER) is None
     with session_scope(session_factory) as session:
         assert GameRepository(session).load(game_id, OWNER).status is GameStatus.ACTIVE
 
@@ -1577,14 +1577,14 @@ async def test_puzzle_answer_phrases_override_start_in_practice_and_daily(
         opened = await conversation.handle(OWNER, "решить задачу", context(idx * 2 + 1))
         shown = await conversation.handle(OWNER, phrase, context(idx * 2 + 2), opened.state)
         assert shown.speech.text.startswith("Решение:")
-        assert PuzzleService(session_factory).find_open(OWNER) is None
+        assert await PuzzleService(session_factory).find_open(OWNER) is None
 
     practice = await conversation.handle(OWNER, "решить задачу", context(15))
-    practice_before = PuzzleService(session_factory).find_open(OWNER)
+    practice_before = await PuzzleService(session_factory).find_open(OWNER)
     assert practice_before is not None
     daily_in_practice = await conversation.handle(OWNER, "покажи ответ задачи дня", context(16), practice.state)
     assert daily_in_practice.speech.text == "Сейчас у нас тренировка. Чтобы открыть задачу дня, скажите «задача дня»."
-    practice_after = PuzzleService(session_factory).find_open(OWNER)
+    practice_after = await PuzzleService(session_factory).find_open(OWNER)
     assert practice_after is not None
     assert (practice_after.attempt.puzzle_id, practice_after.attempt.revision) == (
         practice_before.attempt.puzzle_id,
@@ -1592,7 +1592,7 @@ async def test_puzzle_answer_phrases_override_start_in_practice_and_daily(
     )
 
     daily = await conversation.handle(OWNER, "задача дня", context(20))
-    before = PuzzleService(session_factory).find_open(OWNER)
+    before = await PuzzleService(session_factory).find_open(OWNER)
     assert before is not None
     for idx, phrase in enumerate(("покажи ответ задачи", "покажи ответ задачи дня"), start=21):
         warned = await conversation.handle(OWNER, phrase, context(idx), daily.state)
@@ -1601,7 +1601,7 @@ async def test_puzzle_answer_phrases_override_start_in_practice_and_daily(
         assert warned.state.pending_action.puzzle_action == PendingPuzzleAction(
             PuzzleQuestion.SOLUTION, before.attempt.puzzle_id, before.attempt.revision
         )
-        still_open = PuzzleService(session_factory).find_open(OWNER)
+        still_open = await PuzzleService(session_factory).find_open(OWNER)
         assert still_open is not None
         assert (still_open.attempt.puzzle_id, still_open.attempt.revision) == (
             before.attempt.puzzle_id,
@@ -1655,7 +1655,7 @@ async def test_stale_pending_resign_and_hint_do_not_hijack_open_puzzle(
 
     bare_yes = await conversation.handle(OWNER, "да", context(10), pending_resign.state)
     assert "Сейчас открыта задача" in bare_yes.speech.text
-    assert PuzzleService(session_factory).find_open(OWNER) is not None
+    assert await PuzzleService(session_factory).find_open(OWNER) is not None
     with session_scope(session_factory) as session:
         assert GameRepository(session).load(game_id, OWNER).status is GameStatus.ACTIVE
 
@@ -1708,10 +1708,10 @@ async def test_puzzle_resume_accepts_continue_and_solution_confirm_checks_revisi
     assert not_resumed.speech.text == "Скажите «да» или «нет»."
 
     # Revision mismatch on same puzzle_id rejects stale SOLUTION confirmation.
-    open_now = PuzzleService(session_factory).find_open(OWNER)
+    open_now = await PuzzleService(session_factory).find_open(OWNER)
     assert open_now is not None
     asked = await conversation.handle(OWNER, "не знаю", context(20))
-    PuzzleService(session_factory).hint(OWNER, open_now, context(21))
+    await PuzzleService(session_factory).hint(OWNER, open_now, context(21))
     stale_rev = await conversation.handle(OWNER, "да", context(22), asked.state)
     assert stale_rev.speech.text == "Задача изменилась. Скажите «решить задачу»."
 
@@ -2278,7 +2278,7 @@ async def test_going_back_with_an_open_review_outranks_an_open_puzzle(
     puzzle = await conversation.handle(OWNER, "решить задачу", context(2), mated.state)
     summary = await conversation.handle(OWNER, "разобрать партию", context(3), puzzle.state)
     assert summary.state.reviewing is True
-    assert PuzzleService(session_factory).find_open(OWNER) is not None
+    assert await PuzzleService(session_factory).find_open(OWNER) is not None
 
     backed = await conversation.handle(OWNER, "вернись", context(4), summary.state)
 
@@ -2319,7 +2319,7 @@ async def test_ambiguous_turn_while_solving_a_puzzle_gives_the_puzzle_instructio
     conversation = subject(session_factory, offline_settings)
     started = await conversation.handle(OWNER, "новая игра", context(1))
     offered = await conversation.handle(OWNER, "задача", context(2), started.state)
-    assert PuzzleService(session_factory).find_open(OWNER) is not None
+    assert await PuzzleService(session_factory).find_open(OWNER) is not None
 
     reply = await conversation.handle(OWNER, "ход", context(3), offered.state)
 
@@ -2813,7 +2813,7 @@ async def test_help_inside_a_puzzle_reads_the_instruction_and_leaves_the_attempt
 ) -> None:
     conversation = subject(session_factory, offline_settings)
     offered = await conversation.handle(OWNER, "дай задачу", context(1, new=True))
-    before = PuzzleService(session_factory).find_open(OWNER)
+    before = await PuzzleService(session_factory).find_open(OWNER)
     assert before is not None
 
     helped = await conversation.handle(OWNER, "справка", context(2), offered.state)
@@ -2823,7 +2823,7 @@ async def test_help_inside_a_puzzle_reads_the_instruction_and_leaves_the_attempt
     assert "Разделы справки" in helped.speech.text
     assert paged.state.help == HelpState(topic=HelpTopic.ALL, page=0)
     assert closed.state.help is None
-    after = PuzzleService(session_factory).find_open(OWNER)
+    after = await PuzzleService(session_factory).find_open(OWNER)
     assert after is not None
     assert after.puzzle.id == before.puzzle.id
     assert after.attempt.node == before.attempt.node
@@ -2894,7 +2894,7 @@ async def test_review_navigation_is_recorded_as_review_after_contextual_interpre
         state = (await conversation.handle(OWNER, "дай задачу", context(1), state)).state
     dictated = await conversation.handle(OWNER, "продиктуй ходы", context(2), state)
     forward = await conversation.handle(OWNER, "дальше", context(3), dictated.state)
-    puzzle_before = PuzzleService(session_factory).find_open(OWNER)
+    puzzle_before = await PuzzleService(session_factory).find_open(OWNER)
     with session_scope(session_factory) as session:
         before = ReviewRepository(session).find(game.id, OWNER)
     assert before is not None and before.page == 1
@@ -2905,7 +2905,7 @@ async def test_review_navigation_is_recorded_as_review_after_contextual_interpre
     assert back.speech == dictated.speech
     assert back.state.reviewing is True
     assert replayed == back
-    assert PuzzleService(session_factory).find_open(OWNER) == puzzle_before
+    assert await PuzzleService(session_factory).find_open(OWNER) == puzzle_before
     with session_scope(session_factory) as session:
         after = ReviewRepository(session).find(game.id, OWNER)
         assert after is not None and after.page == 0
@@ -2925,7 +2925,7 @@ async def test_the_puzzle_section_points_back_to_the_game_while_a_puzzle_is_open
     reply = await conversation.handle(OWNER, "справка про партию", context(2), offered.state)
 
     assert "вернуться к партии" in reply.speech.text
-    assert PuzzleService(session_factory).find_open(OWNER) is not None
+    assert await PuzzleService(session_factory).find_open(OWNER) is not None
 
 
 @pytest.mark.parametrize(
@@ -3475,7 +3475,7 @@ async def test_a_puzzle_card_is_drawn_from_the_solver_side_and_the_stored_orient
 
     offered = await conversation.handle(OWNER, "дай задачу", context(1, new=True))
 
-    open_puzzle = PuzzleService(session_factory).find_open(OWNER)
+    open_puzzle = await PuzzleService(session_factory).find_open(OWNER)
     assert open_puzzle is not None
     board = open_puzzle.board()
     # A Lichess puzzle starts after the setup move, so the side to move solves it.
@@ -4400,7 +4400,7 @@ async def test_addressed_color_fact_puzzle_color_and_active_game_dictation_guard
     # Open a puzzle where it is Black's turn while the underlying game is White's:
     # asking color answers Black (the puzzle's side), and underlying game is untouched.
     opened = await conversation.handle(OWNER, "решить задачу", context(5), state)
-    open_puzzle = PuzzleService(session_factory).find_open(OWNER)
+    open_puzzle = await PuzzleService(session_factory).find_open(OWNER)
     assert open_puzzle is not None
     expected_side = "белыми" if open_puzzle.board().turn == chess.WHITE else "черными"
     puzzle_color = await conversation.handle(OWNER, "ты какими ходишь", context(6), opened.state)
@@ -4416,3 +4416,78 @@ async def test_addressed_color_fact_puzzle_color_and_active_game_dictation_guard
     assert "ходов еще не было" in fresh_dictate.speech.text
     assert "Ход 1." not in fresh_dictate.speech.text
     assert fresh_dictate.state.game_id == fresh_confirm.state.game_id
+
+
+async def test_normal_turn_reads_request_replay_once_not_four_times(
+    session_factory: sessionmaker[Session],
+    offline_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Upfront replay inspection collapses puzzle, level, turn and seen checks into one lookup."""
+    calls = 0
+    original = GameRepository.get_request_replay
+
+    def counted(self: GameRepository, *args: object, **kwargs: object):  # noqa: ANN202
+        nonlocal calls
+        calls += 1
+        return original(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(GameRepository, "get_request_replay", counted)
+    conversation = ConversationService(session_factory, FakeEngine(), offline_settings)
+    started = await conversation.handle(OWNER, "", context(1, new=True))
+    calls = 0
+
+    await conversation.handle(OWNER, "пешка е два е четыре", context(2), started.state)
+
+    assert calls == 1
+
+
+def test_product_invariant_defaults_are_pinned() -> None:
+    """Pin shipped confidence, engine deadline and webhook budget defaults against silent drift."""
+    assert Settings.model_fields["voice_move_confidence_threshold"].default == 0.7
+    assert Settings.model_fields["engine_move_deadline_seconds"].default == 3.0
+    assert Settings.model_fields["webhook_deadline_seconds"].default == 4.5
+
+
+async def test_low_confidence_move_asks_confirmation_instead_of_applying(
+    session_factory: sessionmaker[Session],
+    offline_settings: Settings,
+) -> None:
+    """Unknown-word penalty below 0.7 must clarify rather than guess a move."""
+    conversation = ConversationService(session_factory, FakeEngine(), offline_settings)
+    started = await conversation.handle(OWNER, "", context(1))
+    game_id = started.state.game_id or ""
+
+    reply = await conversation.handle(OWNER, "абракадабра чебурашка лалала е четыре", context(2), started.state)
+
+    assert reply.state.clarification is not None
+    assert reply.state.clarification.candidates == ("e2e4",)
+    assert "Сыграть" in reply.speech.text
+    assert "да" in reply.speech.text and "нет" in reply.speech.text
+    with session_scope(session_factory) as session:
+        assert GameRepository(session).load(game_id, OWNER).moves == ()
+
+
+async def test_spoken_claim_draw_refuses_when_unavailable_and_grants_threefold(
+    session_factory: sessionmaker[Session],
+    offline_settings: Settings,
+) -> None:
+    conversation = ConversationService(session_factory, FakeEngine(), offline_settings)
+    started = await conversation.handle(OWNER, "", context(1))
+    game_id = started.state.game_id or ""
+
+    refused = await conversation.handle(OWNER, "требую ничью", context(2), started.state)
+    assert "Ничью сейчас потребовать нельзя." in refused.speech.text
+    with session_scope(session_factory) as session:
+        assert GameRepository(session).load(game_id, OWNER).status is GameStatus.ACTIVE
+        GameRepository(session).append_moves(
+            game_id,
+            OWNER,
+            1,
+            ("g1f3", "g8f6", "f3g1", "f6g8", "g1f3", "g8f6", "f3g1", "f6g8"),
+        )
+
+    granted = await conversation.handle(OWNER, "требую ничью", context(3), refused.state)
+    assert "Троекратное повторение позиции. Ничья." in granted.speech.text
+    with session_scope(session_factory) as session:
+        assert GameRepository(session).load(game_id, OWNER).status is GameStatus.FINISHED

@@ -48,7 +48,7 @@ from yura_chess.presentation import pgn
 from yura_chess.presentation.move_speech import Speech, describe_move
 from yura_chess.settings import Settings
 from yura_chess.storage.analysis_repository import AnalysisRepository
-from yura_chess.storage.database import run_transaction_with_deadlock_retry, session_scope
+from yura_chess.storage.database import run_transaction
 from yura_chess.storage.game_repository import GameRepository
 from yura_chess.storage.review_repository import ReviewRepository, ReviewRevisionConflictError
 
@@ -145,13 +145,15 @@ class ReviewService:
     ) -> ReviewAnswer:
         """Answer one review question and report whether the valuation is complete."""
         if request.question is ReviewQuestion.EXIT:
-            return ReviewAnswer(self.close(owner_key, game), complete=True, question=request.question)
+            return ReviewAnswer(await self.close(owner_key, game), complete=True, question=request.question)
         if request.question is ReviewQuestion.PGN:
-            return ReviewAnswer(self._pgn(owner_key, game), complete=True, question=request.question)
+            return ReviewAnswer(await self._pgn(owner_key, game), complete=True, question=request.question)
         if request.question is ReviewQuestion.MOVES:
-            return ReviewAnswer(self.dictate(owner_key, game, step=0), complete=True, question=request.question)
+            return ReviewAnswer(await self.dictate(owner_key, game, step=0), complete=True, question=request.question)
 
-        stored_review = self._find_review(owner_key, game) if request.question is ReviewQuestion.CONTINUE else None
+        stored_review = (
+            await self._find_review(owner_key, game) if request.question is ReviewQuestion.CONTINUE else None
+        )
         if (
             request.question is ReviewQuestion.CONTINUE
             and pending_question not in _RESUMABLE_ANALYSIS_QUESTIONS
@@ -161,7 +163,7 @@ class ReviewService:
         ):
             # Pure dictation resume with no incomplete analysis pending: avoid wasting engine searches.
             return ReviewAnswer(
-                self._dictate_page(owner_key, game, stored_review, stored_review.page),
+                await self._dictate_page(owner_key, game, stored_review, stored_review.page),
                 complete=True,
                 question=ReviewQuestion.MOVES,
             )
@@ -174,15 +176,15 @@ class ReviewService:
 
         effective_question: ReviewQuestion = request.question
         if request.question is ReviewQuestion.CONTINUE:
-            review = self._find_review(owner_key, game)
+            review = await self._find_review(owner_key, game)
             if complete and review is not None and review.ply != _ANALYSIS_IDLE_PLY:
-                self._set_cursor(owner_key, game, review, review.section, review.page, ply=_ANALYSIS_IDLE_PLY)
-                review = self._find_review(owner_key, game)
+                await self._set_cursor(owner_key, game, review, review.section, review.page, ply=_ANALYSIS_IDLE_PLY)
+                review = await self._find_review(owner_key, game)
             if pending_question in _RESUMABLE_ANALYSIS_QUESTIONS:
                 effective_question = pending_question
             elif complete and review is not None and review.section is ReviewSection.MOVES:
                 return ReviewAnswer(
-                    self._dictate_page(owner_key, game, review, review.page),
+                    await self._dictate_page(owner_key, game, review, review.page),
                     complete=True,
                     question=ReviewQuestion.MOVES,
                 )
@@ -191,9 +193,9 @@ class ReviewService:
             else:
                 effective_question = ReviewQuestion.SUMMARY
         elif not complete:
-            self._record_analysis_cursor(owner_key, game, request.question, pending=True)
+            await self._record_analysis_cursor(owner_key, game, request.question, pending=True)
         else:
-            self._update_existing_analysis_cursor(owner_key, game, request.question)
+            await self._update_existing_analysis_cursor(owner_key, game, request.question)
 
         if effective_question is ReviewQuestion.MISTAKE_COUNT:
             speech = Speech.of(_counts_text(losses, complete) + _partial_tail(game, losses, complete))
@@ -205,25 +207,26 @@ class ReviewService:
             speech = await self._summary(game, losses, complete, best_moves, latest_search_start)
         return ReviewAnswer(speech, complete=complete, question=effective_question)
 
-    def dictate(self, owner_key: str, game: GameState, step: int) -> Speech:
+    async def dictate(self, owner_key: str, game: GameState, step: int) -> Speech:
         """Read the moves page by page; `step` moves the stored cursor."""
-        review = self._open(owner_key, game)
-        return self._dictate_page(owner_key, game, review, 0 if step == 0 else review.page + step)
+        review = await self._open(owner_key, game)
+        return await self._dictate_page(owner_key, game, review, 0 if step == 0 else review.page + step)
 
-    def _dictate_page(self, owner_key: str, game: GameState, review: GameReview, page: int) -> Speech:
+    async def _dictate_page(self, owner_key: str, game: GameState, review: GameReview, page: int) -> Speech:
         pages = pgn.move_pages(game)
         page = max(0, min(page, len(pages) - 1))
-        self._set_cursor(owner_key, game, review, ReviewSection.MOVES, page, ply=review.ply)
+        await self._set_cursor(owner_key, game, review, ReviewSection.MOVES, page, ply=review.ply)
         lines = pages[page]
         if not lines:
             return Speech.of("В этой партии ходов не было.")
         tail = " Скажите «дальше»." if page + 1 < len(pages) else " Конец партии. Скажите «выйти из разбора»."
         return Speech.of(" ".join(lines) + tail)
 
-    def close(self, owner_key: str, game: GameState) -> Speech:
+    async def close(self, owner_key: str, game: GameState) -> Speech:
         """Forget the cursor; the game and its checkpoints stay as they are."""
-        with session_scope(self._session_factory) as session:
-            ReviewRepository(session).finish(game.id, owner_key)
+        await run_transaction(
+            self._session_factory, lambda session: ReviewRepository(session).finish(game.id, owner_key)
+        )
         return Speech.of("Закрываю разбор. Скажите «новая игра» или «реванш».")
 
     @staticmethod
@@ -265,7 +268,7 @@ class ReviewService:
                 mode=GameMode.TRAINING,
             )
 
-        branch = run_transaction_with_deadlock_retry(self._session_factory, create_branch)
+        branch = await run_transaction(self._session_factory, create_branch, retry_deadlock=True)
         number = board.fullmove_number
         side = "чёрными" if game.player_color is PlayerColor.BLACK else "белыми"
         return branch.id, Speech.of(
@@ -341,10 +344,10 @@ class ReviewService:
             f"{alternative}" + _partial_tail(game, losses, complete)
         )
 
-    def _pgn(self, owner_key: str, game: GameState) -> Speech:
+    async def _pgn(self, owner_key: str, game: GameState) -> Speech:
         """The export for the screen; the same moves stay available by voice."""
-        review = self._open(owner_key, game)
-        self._set_cursor(owner_key, game, review, ReviewSection.MOVES, 0)
+        review = await self._open(owner_key, game)
+        await self._set_cursor(owner_key, game, review, ReviewSection.MOVES, 0)
         export = pgn.export(game, final_outcome(game))
         if len(export) > _PGN_PREVIEW_LIMIT:
             prefix = export[:_PGN_PREVIEW_LIMIT].rsplit(" ", 1)[0]
@@ -357,11 +360,12 @@ class ReviewService:
             tts="Запись партии в PGN. Чтобы услышать ходы, скажите «продиктуй партию».",
         )
 
-    def _find_review(self, owner_key: str, game: GameState) -> GameReview | None:
-        with session_scope(self._session_factory) as session:
-            return ReviewRepository(session).find(game.id, owner_key)
+    async def _find_review(self, owner_key: str, game: GameState) -> GameReview | None:
+        return await run_transaction(
+            self._session_factory, lambda session: ReviewRepository(session).find(game.id, owner_key)
+        )
 
-    def _record_analysis_cursor(
+    async def _record_analysis_cursor(
         self,
         owner_key: str,
         game: GameState,
@@ -374,11 +378,11 @@ class ReviewService:
         if cursor is None:
             return
         section, page = cursor
-        review = self._open(owner_key, game)
+        review = await self._open(owner_key, game)
         ply = _ANALYSIS_PENDING_PLY if pending else _ANALYSIS_IDLE_PLY
-        self._set_cursor(owner_key, game, review, section, page, ply=ply)
+        await self._set_cursor(owner_key, game, review, section, page, ply=ply)
 
-    def _update_existing_analysis_cursor(
+    async def _update_existing_analysis_cursor(
         self,
         owner_key: str,
         game: GameState,
@@ -388,10 +392,10 @@ class ReviewService:
         cursor = _cursor_for_question(question)
         if cursor is None:
             return
-        review = self._find_review(owner_key, game)
+        review = await self._find_review(owner_key, game)
         if review is not None:
             section, page = cursor
-            self._set_cursor(owner_key, game, review, section, page, ply=_ANALYSIS_IDLE_PLY)
+            await self._set_cursor(owner_key, game, review, section, page, ply=_ANALYSIS_IDLE_PLY)
 
     def _review_deadline(self) -> float:
         return min(
@@ -422,8 +426,10 @@ class ReviewService:
             self._precomputer.begin_foreground(owner_key, game.id)
         try:
             expected_hashes = player_position_hashes(game)
-            with session_scope(self._session_factory) as session:
-                stored = AnalysisRepository(session).list_for_game(game.id, owner_key)
+            stored = await run_transaction(
+                self._session_factory,
+                lambda session: AnalysisRepository(session).list_for_game(game.id, owner_key),
+            )
             known = {
                 point.ply: point
                 for point in stored
@@ -437,8 +443,7 @@ class ReviewService:
                     return known, False, best_moves
                 if self._precomputer is not None:
                     if waited_for_peer:
-                        with session_scope(self._session_factory) as session:
-                            cached = AnalysisRepository(session).find(game.id, owner_key, ply)
+                        cached = await self._find_checkpoint(owner_key, game.id, ply)
                         if cached is not None and cached.position_hash == expected_hashes[ply]:
                             known[ply] = cached
                             continue
@@ -454,8 +459,7 @@ class ReviewService:
                             await asyncio.wait_for(existing.wait(), timeout=wait_limit)
                         except TimeoutError:
                             return known, False, best_moves
-                        with session_scope(self._session_factory) as session:
-                            reloaded = AnalysisRepository(session).find(game.id, owner_key, ply)
+                        reloaded = await self._find_checkpoint(owner_key, game.id, ply)
                         if reloaded is not None and reloaded.position_hash == expected_hashes[ply]:
                             known[ply] = reloaded
                             continue
@@ -514,9 +518,11 @@ class ReviewService:
             ),
         )
         best_move = before.best.move if before.best is not None else None
-        with session_scope(self._session_factory) as session:
-            saved = AnalysisRepository(session).upsert(checkpoint, preserve_existing=True)
-            return saved, best_move
+        saved = await run_transaction(
+            self._session_factory,
+            lambda session: AnalysisRepository(session).upsert(checkpoint, preserve_existing=True),
+        )
+        return saved, best_move
 
     async def _score_after(
         self,
@@ -581,11 +587,18 @@ class ReviewService:
         except (EngineUnavailableError, EngineSearchTimeoutError):
             return None
 
-    def _open(self, owner_key: str, game: GameState) -> GameReview:
-        with session_scope(self._session_factory) as session:
-            return ReviewRepository(session).start(game.id, owner_key)
+    async def _find_checkpoint(self, owner_key: str, game_id: str, ply: int) -> AnalysisCheckpoint | None:
+        return await run_transaction(
+            self._session_factory,
+            lambda session: AnalysisRepository(session).find(game_id, owner_key, ply),
+        )
 
-    def _set_cursor(
+    async def _open(self, owner_key: str, game: GameState) -> GameReview:
+        return await run_transaction(
+            self._session_factory, lambda session: ReviewRepository(session).start(game.id, owner_key)
+        )
+
+    async def _set_cursor(
         self,
         owner_key: str,
         game: GameState,
@@ -598,16 +611,19 @@ class ReviewService:
         """Store the cursor absolutely, so re-reading the same page is a no-op."""
         if review.section is section and review.page == page and review.ply == ply:
             return
+
+        def write(session: Session) -> None:
+            repository = ReviewRepository(session)
+            current = repository.find(game.id, owner_key)
+            if current is None:
+                current = repository.start(game.id, owner_key)
+            if current.section is section and current.page == page and current.ply == ply:
+                return
+            repository.set_cursor(game.id, owner_key, current.revision, section, ply=ply, page=page)
+
         for _ in range(2):
             try:
-                with session_scope(self._session_factory) as session:
-                    repository = ReviewRepository(session)
-                    current = repository.find(game.id, owner_key)
-                    if current is None:
-                        current = repository.start(game.id, owner_key)
-                    if current.section is section and current.page == page and current.ply == ply:
-                        return
-                    repository.set_cursor(game.id, owner_key, current.revision, section, ply=ply, page=page)
+                await run_transaction(self._session_factory, write)
                 return
             except ReviewRevisionConflictError:
                 continue

@@ -20,7 +20,6 @@ from typing import Literal
 
 import chess
 from sqlalchemy.orm import Session, sessionmaker
-from starlette.concurrency import run_in_threadpool
 
 from yura_chess.application.review_service import REVIEW_CANDIDATES, board_before, player_position_hashes
 from yura_chess.application.training_service import PositionSearch
@@ -36,7 +35,7 @@ from yura_chess.domain.game import GameState, GameStatus, PlayerColor
 from yura_chess.engine.stockfish import EngineSearchTimeoutError, EngineUnavailableError
 from yura_chess.settings import Settings
 from yura_chess.storage.analysis_repository import AnalysisRepository
-from yura_chess.storage.database import run_transaction_with_deadlock_retry, session_scope
+from yura_chess.storage.database import run_transaction
 from yura_chess.storage.game_repository import GameRepository
 
 logger = logging.getLogger(__name__)
@@ -327,7 +326,7 @@ class ReviewPrecomputer:
         self._active_jobs[job.key] = job
         try:
             try:
-                loaded = await run_in_threadpool(self._load_missing, job)
+                loaded = await self._load_missing(job)
             except Exception:  # noqa: BLE001 - background work must never crash the worker
                 logger.warning("background review load failed", exc_info=True)
                 return "invalid", 0
@@ -368,15 +367,20 @@ class ReviewPrecomputer:
         finally:
             self._active_jobs.pop(job.key, None)
 
-    def _load_missing(self, job: _ReviewJob) -> tuple[GameState, list[int]] | None:
-        with session_scope(self._session_factory) as session:
+    async def _load_missing(self, job: _ReviewJob) -> tuple[GameState, list[int]] | None:
+        def load(session: Session) -> tuple[GameState, tuple[AnalysisCheckpoint, ...]] | None:
             try:
                 game = GameRepository(session).load(job.game_id, job.owner_key)
             except LookupError:
                 return None
             if game.status is GameStatus.ACTIVE or game.revision != job.expected_revision:
                 return None
-            stored = AnalysisRepository(session).list_for_game(game.id, job.owner_key)
+            return game, AnalysisRepository(session).list_for_game(game.id, job.owner_key)
+
+        loaded = await run_transaction(self._session_factory, load)
+        if loaded is None:
+            return None
+        game, stored = loaded
         expected_hashes = player_position_hashes(game)
         known = {
             point.ply
@@ -424,10 +428,10 @@ class ReviewPrecomputer:
                 skill_level=self._settings.engine_analysis_skill_level,
             ),
         )
-        persisted = await run_in_threadpool(self._persist_checkpoint, job, ply, move_uci, checkpoint)
+        persisted = await self._persist_checkpoint(job, ply, move_uci, checkpoint)
         return "saved" if persisted else "invalid"
 
-    def _persist_checkpoint(
+    async def _persist_checkpoint(
         self,
         job: _ReviewJob,
         ply: int,
@@ -446,7 +450,7 @@ class ReviewPrecomputer:
             AnalysisRepository(session).upsert(checkpoint, preserve_existing=True)
             return True
 
-        return run_transaction_with_deadlock_retry(self._session_factory, write)
+        return await run_transaction(self._session_factory, write, retry_deadlock=True)
 
     async def _analyse_background(self, board: chess.Board) -> PositionAnalysis | None:
         search_time = self._settings.engine_review_time_seconds

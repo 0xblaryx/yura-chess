@@ -1075,18 +1075,27 @@ _PREFERENCE_PATTERNS: tuple[tuple[PreferenceChange, re.Pattern[str]], ...] = (
 # Coaching phrases are read before the control table: «где я ошибся» and «как
 # оценивается позиция» would otherwise be heard as position questions.
 _TRAINING_PATTERNS: tuple[tuple[TrainingQuestion, re.Pattern[str]], ...] = (
-    (
-        TrainingQuestion.ENABLE,
-        re.compile(
-            r"(включи|запусти|давай)\w*( режим)? тренер|^режим тренера$|будь тренером|тренируй|"
-            r"^включи режим трения$"
-        ),
-    ),
+    # Disable before enable/hint so negated coaching phrases («не будь тренером»,
+    # «не тренируй меня», «выключи подсказки», «не надо подсказок») never enable
+    # the trainer or request a hint.
     (
         TrainingQuestion.DISABLE,
         re.compile(
-            r"(выключи|отключи|убери)\w*( режим)? тренер|без подсказок|играй честно|"
+            r"(?:выключи|отключи|убери)\w*(?: режим)? тренер|"
+            r"\b(?:не|не надо|не нужно|не хочу|хватит|перестань|отмени)\s+"
+            r"(?:(?:включа|запуска)\w*\s+|(?:быть|будь)\s+)?(?:режим\w*\s+)?тренер\w*|"
+            r"\b(?:не|не надо|не нужно|не хочу|хватит|перестань)\s+(?:меня\s+)?тренир(?:уй|ова)\w*|"
+            r"без подсказок|играй честно|"
+            r"(?:выключи|отключи|убери|хватит|не надо|не нужно|не хочу|не давай)\w*(?:\s+мне)?\s+подсказ\w*|"
+            r"\bне\s+(?:подсказыва|совету)\w*|"
             r"^выключи (?:режим трения|стримеры)$"
+        ),
+    ),
+    (
+        TrainingQuestion.ENABLE,
+        re.compile(
+            r"(включи|запусти|давай)\w*( режим)? тренер|^режим тренера$|(?<!\bне )будь тренером|(?<!\bне )тренируй|"
+            r"^включи режим трения$"
         ),
     ),
     (TrainingQuestion.KEEP_MOVE, re.compile(r"оставить мой ход|оставь мой ход|оставляю ход")),

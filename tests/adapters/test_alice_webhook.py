@@ -6,8 +6,11 @@ import asyncio
 import hmac
 import json
 import re
+import time
 from datetime import date
 from hashlib import sha256
+from threading import Event
+from time import monotonic
 from typing import Any
 
 import chess
@@ -35,6 +38,7 @@ from yura_chess.adapters.alice.webhook import (
     _conversation_state,
     _session_state_update,
 )
+from yura_chess.adapters.yandex_images import BoardImageService
 from yura_chess.application.command_router import (
     CommandKind,
     PendingClarification,
@@ -49,8 +53,10 @@ from yura_chess.application.conversation import ConversationService, Conversatio
 from yura_chess.application.game_service import GameService, RequestContext
 from yura_chess.application.player_identity import UnidentifiedRequestError, owner_key, traffic_source
 from yura_chess.application.puzzle_service import PuzzleService
-from yura_chess.domain.game import PlayerColor
+from yura_chess.domain.game import GameStatus, PlayerColor
+from yura_chess.engine.stockfish import EngineUnavailableError, StockfishPool
 from yura_chess.main import create_app
+from yura_chess.presentation.board_image import position_hash
 from yura_chess.presentation.feedback_speech import REVIEW_BUTTON_TITLE, REVIEW_BUTTON_URL, REVIEW_PROMPT
 from yura_chess.presentation.help_speech import HelpState, HelpTopic
 from yura_chess.presentation.move_speech import PAUSE_MARKUP
@@ -91,6 +97,7 @@ def build_client(
     engine: FakeEngine | None = None,
     deadline: float = 4.5,
     skill_id: str | None = None,
+    board_images: BoardImageService | None = None,
 ) -> httpx.AsyncClient:
     """Wire the app by hand: the lifespan would open its own database engine."""
     settings = Settings(  # type: ignore[call-arg]
@@ -103,6 +110,8 @@ def build_client(
     app = create_app(settings)
     app.state.session_factory = session_factory
     app.state.engine_pool = engine or FakeEngine()
+    if board_images is not None:
+        app.state.board_images = board_images
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
 
 
@@ -1353,10 +1362,10 @@ async def test_a_replay_cache_write_failure_does_not_discard_the_answer(
     session_factory: sessionmaker[Session],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def fail_store(*args: object, **kwargs: object) -> None:
+    async def fail_store(*args: object, **kwargs: object) -> None:
         raise RuntimeError("cache unavailable")
 
-    monkeypatch.setattr(ConversationService, "store_response", fail_store)
+    monkeypatch.setattr(ConversationService, "store_response_with_prompts", fail_store)
     async with build_client(session_factory) as client:
         response = await client.post("/alice/webhook", json=alice_request(1, command="новая игра"))
 
@@ -1370,12 +1379,12 @@ async def test_a_level_change_survives_a_lost_response_cache_write(
 ) -> None:
     """The outer cache is allowed to fail; the retry must still answer the change, not repeat it."""
 
-    def fail_store(*args: object, **kwargs: object) -> None:
+    async def fail_store(*args: object, **kwargs: object) -> None:
         raise RuntimeError("cache unavailable")
 
     async with build_client(session_factory) as client:
         started = (await client.post("/alice/webhook", json=alice_request(1, command="новая игра уровень семь"))).json()
-        monkeypatch.setattr(ConversationService, "store_response", fail_store)
+        monkeypatch.setattr(ConversationService, "store_response_with_prompts", fail_store)
         first = (
             await client.post(
                 "/alice/webhook",
@@ -1477,7 +1486,7 @@ async def test_clean_daily_solve_offers_training_bridge_only_when_review_does_no
         opened = (
             await client.post("/alice/webhook", json=alice_request(1, command="задача дня", new=True, screen=True))
         ).json()
-        open_puzzle = PuzzleService(session_factory).find_open(owner)
+        open_puzzle = await PuzzleService(session_factory).find_open(owner)
         assert open_puzzle is not None
         expected = open_puzzle.expected
         move_cmd = f"{expected[:2]} {expected[2:4]}"
@@ -1506,7 +1515,7 @@ async def test_daily_solve_suppresses_training_bridge_when_review_prompt_wins(
         opened = (
             await client.post("/alice/webhook", json=alice_request(1, command="задача дня", new=True, screen=True))
         ).json()
-        open_puzzle = PuzzleService(session_factory).find_open(owner)
+        open_puzzle = await PuzzleService(session_factory).find_open(owner)
         assert open_puzzle is not None
         expected = open_puzzle.expected
         solved = (
@@ -1746,7 +1755,7 @@ async def test_imperative_solve_clarifies_inside_open_puzzle_without_replacing_o
     async with build_client(session_factory) as client:
         # Outside a puzzle, «реши задачу» opens a practice puzzle.
         started = (await client.post("/alice/webhook", json=alice_request(1, command="реши задачу", new=True))).json()
-        first_open = PuzzleService(session_factory).find_open(owner)
+        first_open = await PuzzleService(session_factory).find_open(owner)
         assert first_open is not None
 
         # Inside a practice puzzle, «реши задачу» and «реши задачу дня» clarify with executable commands.
@@ -1762,7 +1771,7 @@ async def test_imperative_solve_clarifies_inside_open_puzzle_without_replacing_o
                 json=alice_request(3, command="реши задачу дня", session_state=clarify_practice["session_state"]),
             )
         ).json()
-        still_open = PuzzleService(session_factory).find_open(owner)
+        still_open = await PuzzleService(session_factory).find_open(owner)
         assert still_open is not None and still_open.attempt.puzzle_id == first_open.attempt.puzzle_id
 
         # Switch to daily puzzle and verify «реши задачу дня» does not trigger daily_retry or reveal.
@@ -1789,7 +1798,7 @@ async def test_imperative_solve_clarifies_inside_open_puzzle_without_replacing_o
     assert "Решение:" not in clarify_in_daily["response"]["text"]
 
 
-def test_store_alice_response_never_overwrites_existing_winning_payload(
+async def test_store_alice_response_never_overwrites_existing_winning_payload(
     session_factory: sessionmaker[Session],
 ) -> None:
     owner = owner_key(SecretStr(TEST_IDENTITY_SALT), USER_A, "device-1")
@@ -1802,8 +1811,8 @@ def test_store_alice_response_never_overwrites_existing_winning_payload(
         traffic_source="real",
     )
     service = GameService(session_factory, FakeEngine())
-    winner = service.store_alice_response_with_prompts(owner, ctx, '{"winner":true}', None)
-    rival = service.store_alice_response_with_prompts(
+    winner = await service.store_alice_response_with_prompts(owner, ctx, '{"winner":true}', None)
+    rival = await service.store_alice_response_with_prompts(
         owner,
         ctx,
         '{"winner":false}',
@@ -1829,7 +1838,7 @@ async def test_replayed_puzzle_reply_preserves_variant_when_alice_cache_is_empty
             opened = (
                 await client.post("/alice/webhook", json=alice_request(1, command="задача дня", new=True, screen=True))
             ).json()
-            current = PuzzleService(session_factory).find_open(owner)
+            current = await PuzzleService(session_factory).find_open(owner)
             assert current is not None
             move_cmd = f"{current.expected[:2]} {current.expected[2:4]}"
             session_state = opened["session_state"]
@@ -1866,3 +1875,343 @@ async def test_replayed_puzzle_reply_preserves_variant_when_alice_cache_is_empty
                 select(UsageRequestRow).where(UsageRequestRow.daily_prompt_kind == "practice_solved")
             ).all()
             assert len(marked) == 1
+
+
+async def test_delayed_db_does_not_block_event_loop_webhook_deadlines_or_engine_acquire(
+    session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stalled DB call on a worker thread must not stall loop timers or rival requests."""
+    entered = Event()
+    release = Event()
+    original_get_replay = GameRepository.get_request_replay
+
+    def slow_for_stalled_session(
+        self: GameRepository,
+        skill_id: str,
+        session_id: str,
+        message_id: str,
+        fingerprint: str,
+        owner: str,
+    ):  # noqa: ANN202
+        if session_id == "stalled-db-session":
+            entered.set()
+            release.wait(timeout=2.0)
+        return original_get_replay(self, skill_id, session_id, message_id, fingerprint, owner)
+
+    monkeypatch.setattr(GameRepository, "get_request_replay", slow_for_stalled_session)
+
+    # Stockfish pool with 1 busy worker and a tight acquire timeout, run concurrently with the stalled DB call.
+    worker_busy = Event()
+    worker_release = Event()
+
+    class BusyProcess:
+        def best_move(self, board: chess.Board, search_time: float, *, level: int | None = None) -> str:
+            worker_busy.set()
+            worker_release.wait(timeout=2.0)
+            return next(iter(board.legal_moves)).uci()
+
+        def close(self) -> None:
+            return None
+
+    pool_settings = Settings(  # type: ignore[call-arg]
+        environment="test",
+        database_url=UNREACHABLE_DATABASE_URL,
+        identity_salt=TEST_IDENTITY_SALT,
+        engine_pool_size=1,
+        engine_acquire_timeout_seconds=0.05,
+        engine_move_deadline_seconds=0.5,
+    )
+    pool = StockfishPool(pool_settings, process_factory=lambda: BusyProcess())  # type: ignore[arg-type,return-value]
+    await pool.start()
+
+    max_tick_gap = 0.0
+    stop_heartbeat = asyncio.Event()
+    holder: asyncio.Task[str] | None = None
+
+    async def heartbeat() -> None:
+        nonlocal max_tick_gap
+        last = monotonic()
+        while not stop_heartbeat.is_set():
+            await asyncio.sleep(0.01)
+            now = monotonic()
+            max_tick_gap = max(max_tick_gap, now - last)
+            last = now
+
+    try:
+        async with build_client(session_factory, deadline=0.12) as client:
+            beat = asyncio.create_task(heartbeat())
+            stalled_started = monotonic()
+            stalled_task = asyncio.create_task(
+                client.post(
+                    "/alice/webhook",
+                    json=alice_request(1, session_id="stalled-db-session", user_id=USER_A, command="новая игра"),
+                )
+            )
+            assert await asyncio.to_thread(entered.wait, 1.0)
+
+            # While request A is blocked inside a worker thread DB call:
+            # 1) A rival fast webhook completes immediately.
+            fast_started = monotonic()
+            fast_reply = await client.post(
+                "/alice/webhook",
+                json=alice_request(1, session_id="fast-session", user_id=USER_B, command="ping"),
+            )
+            fast_elapsed = monotonic() - fast_started
+
+            # 2) Stockfish acquire timeout fires on time instead of starving behind the DB thread.
+            holder = asyncio.create_task(pool.best_move(chess.Board(), search_time=0.5))
+            assert await asyncio.to_thread(worker_busy.wait, 1.0)
+            acquire_started = monotonic()
+            with pytest.raises(EngineUnavailableError):
+                await pool.best_move(chess.Board(), search_time=0.5)
+            acquire_elapsed = monotonic() - acquire_started
+
+            # 3) Request A's webhook deadline fires on time while the worker thread is still blocked.
+            stalled_reply = await stalled_task
+            stalled_elapsed = monotonic() - stalled_started
+
+            stop_heartbeat.set()
+            await beat
+    finally:
+        release.set()
+        worker_release.set()
+        if holder is not None:
+            await asyncio.gather(holder, return_exceptions=True)
+        await pool.stop()
+        # Allow any released background threadpool call to settle cleanly before fixture teardown.
+        await asyncio.to_thread(time.sleep, 0.05)
+
+    assert fast_reply.status_code == 200
+    assert fast_reply.json()["response"]["text"] == "pong"
+    assert fast_elapsed < 0.1
+    assert acquire_elapsed < 0.25
+    assert stalled_reply.status_code == 200
+    assert "чуть больше времени" in stalled_reply.json()["response"]["text"]
+    assert stalled_elapsed < 0.35
+    assert max_tick_gap < 0.15
+
+
+class _RecordingBoardImages(BoardImageService):
+    """Records every board card position hash rendered during a webhook turn."""
+
+    def __init__(self, session_factory: sessionmaker[Session]) -> None:
+        settings = Settings(  # type: ignore[call-arg]
+            environment="test",
+            database_url=UNREACHABLE_DATABASE_URL,
+            identity_salt=TEST_IDENTITY_SALT,
+        )
+        self.rendered_hashes: list[str] = []
+        super().__init__(session_factory, settings, uploader=lambda _png: "img-test")
+
+    async def image_id_for(self, pos_hash: str, render, budget_seconds: float) -> str | None:  # noqa: ANN001
+        self.rendered_hashes.append(pos_hash)
+        return f"img-{len(self.rendered_hashes)}"
+
+
+@pytest.mark.parametrize(
+    "card_kind", ["board_move", "board_position", "pgn_short", "pgn_long", "puzzle_practice", "puzzle_daily"]
+)
+async def test_screen_cards_carry_no_information_absent_from_speech(
+    card_kind: str,
+    session_factory: sessionmaker[Session],
+) -> None:
+    """Product invariant 6: every card type reflects only what speech already conveys.
+
+    Screen-only `ResponseButton` links/chips (e.g. review URL button, daily quick button)
+    are explicitly exempted as screen affordances; their spoken instruction remains in speech.
+    """
+    owner_screen = owner_key(SecretStr(TEST_IDENTITY_SALT), USER_A, "device-1")
+    images = _RecordingBoardImages(session_factory)
+    async with build_client(session_factory, engine=FakeEngine(), board_images=images) as client:
+        if card_kind in {"board_move", "board_position"}:
+            started_screen = (
+                await client.post(
+                    "/alice/webhook", json=alice_request(1, session_id="s-scr", user_id=USER_A, new=True, screen=True)
+                )
+            ).json()
+            started_voice = (
+                await client.post(
+                    "/alice/webhook", json=alice_request(1, session_id="s-voi", user_id=USER_B, new=True, screen=False)
+                )
+            ).json()
+            images.rendered_hashes.clear()
+            moved_screen = (
+                await client.post(
+                    "/alice/webhook",
+                    json=alice_request(
+                        2,
+                        session_id="s-scr",
+                        user_id=USER_A,
+                        command="пешка е два е четыре",
+                        state=started_screen["user_state_update"],
+                        session_state=started_screen["session_state"],
+                        screen=True,
+                    ),
+                )
+            ).json()
+            moved_voice = (
+                await client.post(
+                    "/alice/webhook",
+                    json=alice_request(
+                        2,
+                        session_id="s-voi",
+                        user_id=USER_B,
+                        command="пешка е два е четыре",
+                        state=started_voice["user_state_update"],
+                        session_state=started_voice["session_state"],
+                        screen=False,
+                    ),
+                )
+            ).json()
+            if card_kind == "board_move":
+                shown, spoken = moved_screen, moved_voice
+            else:
+                images.rendered_hashes.clear()
+                shown = (
+                    await client.post(
+                        "/alice/webhook",
+                        json=alice_request(
+                            3,
+                            session_id="s-scr",
+                            user_id=USER_A,
+                            command="какая позиция",
+                            state=moved_screen["user_state_update"],
+                            session_state=moved_screen["session_state"],
+                            screen=True,
+                        ),
+                    )
+                ).json()
+                spoken = (
+                    await client.post(
+                        "/alice/webhook",
+                        json=alice_request(
+                            3,
+                            session_id="s-voi",
+                            user_id=USER_B,
+                            command="какая позиция",
+                            state=moved_voice["user_state_update"],
+                            session_state=moved_voice["session_state"],
+                            screen=False,
+                        ),
+                    )
+                ).json()
+            assert shown["response"]["text"] == spoken["response"]["text"]
+            assert spoken["response"].get("card") is None
+            card = shown["response"]["card"]
+            assert card["type"] == "BigImage"
+            assert card["title"] == "Ваш ход"
+            with session_scope(session_factory) as session:
+                state = GameRepository(session).load(moved_screen["user_state_update"]["game_id"], owner_screen)
+            expected_board = state.board()
+            expected_hash = position_hash(expected_board, PlayerColor.WHITE, state.moves[-1])
+            assert images.rendered_hashes == [expected_hash]
+            # The spoken reply names the exact moves (or position) the card displays.
+            if card_kind == "board_move":
+                assert "e2 e4" in spoken["response"]["text"]
+                assert f"{state.moves[-1][:2]} {state.moves[-1][2:4]}" in spoken["response"]["text"]
+            else:
+                assert "Восьмая горизонталь" in spoken["response"]["text"]
+                assert "ладья a8" in spoken["response"]["text"]
+            return
+
+        if card_kind in {"pgn_short", "pgn_long"}:
+            moves = ("e2e4", "e7e5") if card_kind == "pgn_short" else ("g1f3", "g8f6", "f3g1", "f6g8") * 40
+            for uid in (USER_A, USER_B):
+                owner = owner_key(SecretStr(TEST_IDENTITY_SALT), uid, "device-1")
+                with session_scope(session_factory) as session:
+                    repo = GameRepository(session)
+                    g = repo.create_game(owner, PlayerColor.WHITE)
+                    repo.append_moves(g.id, owner, g.revision, moves, status=GameStatus.RESIGNED)
+            shown = (
+                await client.post(
+                    "/alice/webhook",
+                    json=alice_request(1, session_id="pgn-scr", user_id=USER_A, command="pgn", screen=True),
+                )
+            ).json()
+            spoken = (
+                await client.post(
+                    "/alice/webhook",
+                    json=alice_request(1, session_id="pgn-voi", user_id=USER_B, command="pgn", screen=False),
+                )
+            ).json()
+            assert shown["response"]["text"] == spoken["response"]["text"]
+            assert spoken["response"].get("card") is None
+            card = shown["response"]["card"]
+            assert card["type"] == "ItemsList"
+            assert card["header"]["text"] == "PGN"
+            card_tokens = " ".join(item["description"] for item in card["items"]).split()
+            speech_tokens = spoken["response"]["text"].split()
+            assert card_tokens
+            # Every token shown on the screen card appears in order in the spoken/text reply.
+            it = iter(speech_tokens)
+            assert all(token in it for token in card_tokens)
+            return
+
+        # Puzzle cards: both practice and daily puzzles.
+        command = "задача дня" if card_kind == "puzzle_daily" else "дай задачу"
+        if card_kind == "puzzle_practice":
+            for uid in (USER_A, USER_B):
+                owner = owner_key(SecretStr(TEST_IDENTITY_SALT), uid, "device-1")
+                with session_scope(session_factory) as session:
+                    PuzzleRepository(session).start_attempt(owner, "001cr")
+            command = "повтори задачу"
+        shown = (
+            await client.post(
+                "/alice/webhook",
+                json=alice_request(1, session_id="puz-scr", user_id=USER_A, command=command, screen=True),
+            )
+        ).json()
+        spoken = (
+            await client.post(
+                "/alice/webhook",
+                json=alice_request(1, session_id="puz-voi", user_id=USER_B, command=command, screen=False),
+            )
+        ).json()
+        assert shown["response"]["text"] == spoken["response"]["text"]
+        assert spoken["response"].get("card") is None
+        card = shown["response"]["card"]
+        assert card["type"] == "BigImage"
+        assert card["title"] == "Задача"
+        open_puz = await PuzzleService(session_factory).find_open(owner_screen)
+        assert open_puz is not None
+        board = open_puz.board()
+        solver = PlayerColor.WHITE if board.turn is chess.WHITE else PlayerColor.BLACK
+        expected_hash = position_hash(board, solver, open_puz.last_move)
+        assert images.rendered_hashes == [expected_hash]
+        side_word = "ход белых" if solver is PlayerColor.WHITE else "ход черных"
+        assert side_word in spoken["response"]["text"].casefold()
+        assert "задача" in spoken["response"]["text"].casefold()
+
+
+async def test_screen_only_buttons_are_explicitly_exempt_and_have_spoken_equivalents(
+    session_factory: sessionmaker[Session],
+) -> None:
+    """Screen-only buttons (review URL, daily shortcut) are omitted without a screen while speech keeps the action."""
+    for uid in (USER_A, USER_B):
+        owner = owner_key(SecretStr(TEST_IDENTITY_SALT), uid, "device-1")
+        with session_scope(session_factory) as session:
+            PuzzleRepository(session).start_attempt(owner, "001cr")
+
+    async with build_client(session_factory) as client:
+        shown = (
+            await client.post(
+                "/alice/webhook",
+                json=alice_request(
+                    1, session_id="btn-scr", user_id=USER_A, command="слон д семь е восемь", screen=True
+                ),
+            )
+        ).json()
+        spoken = (
+            await client.post(
+                "/alice/webhook",
+                json=alice_request(
+                    1, session_id="btn-voi", user_id=USER_B, command="слон д семь е восемь", screen=False
+                ),
+            )
+        ).json()
+
+    assert shown["response"]["text"] == spoken["response"]["text"]
+    assert shown["response"]["buttons"] == [{"title": DAILY_BUTTON_TITLE, "hide": True}]
+    assert "buttons" not in spoken["response"]
+    assert "задача дня" in spoken["response"]["text"].casefold()

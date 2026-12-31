@@ -11,6 +11,7 @@ from alembic.script import ScriptDirectory
 from sqlalchemy import Engine, create_engine, inspect, text
 from sqlalchemy.exc import DatabaseError, OperationalError
 from sqlalchemy.orm import Session, sessionmaker
+from starlette.concurrency import run_in_threadpool
 
 from yura_chess.settings import Settings
 from yura_chess.storage.models import Base
@@ -68,6 +69,28 @@ def run_transaction_with_deadlock_retry[T](
             if attempt == 1 or not _is_mariadb_deadlock(error):
                 raise
     raise AssertionError("deadlock retry loop did not return or raise")
+
+
+async def run_transaction[T](
+    session_factory: sessionmaker[Session],
+    operation: Callable[[Session], T],
+    *,
+    retry_deadlock: bool = False,
+) -> T:
+    """Run one short synchronous transaction on the worker threadpool.
+
+    Never yield a `Session` across an `await` or across threads: `operation`
+    receives a fresh session inside the worker thread and must return only
+    domain dataclasses, primitives, or fully materialized collections.
+    """
+
+    def execute() -> T:
+        if retry_deadlock:
+            return run_transaction_with_deadlock_retry(session_factory, operation)
+        with session_scope(session_factory) as session:
+            return operation(session)
+
+    return await run_in_threadpool(execute)
 
 
 def _is_mariadb_deadlock(error: OperationalError) -> bool:
