@@ -81,14 +81,14 @@ raised by the target.
 
 ### devkit-core
 
-- ~/.claude/agentic-devkit/plugins/core/conduct/overview.md
+- ~/.local/share/agentic-devkit/plugins/core/conduct/overview.md
 
 ### devkit-frontend
 
-- ~/.claude/agentic-devkit/plugins/frontend/conduct/overview.md
+- ~/.local/share/agentic-devkit/plugins/frontend/conduct/overview.md
 
 ### devkit-css
 
-- ~/.claude/agentic-devkit/plugins/css/conduct/overview.md
+- ~/.local/share/agentic-devkit/plugins/css/conduct/overview.md
 
 <!-- devkit-toolkit:end -->
