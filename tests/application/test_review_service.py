@@ -372,8 +372,8 @@ async def test_the_dictation_pages_through_the_moves_and_stores_its_cursor(
     service = ReviewService(session_factory, FakeEngine(), offline_settings)
     game = finished_game(session_factory, moves=moves)
 
-    first = service.dictate(OWNER, game, step=0)
-    second = service.dictate(OWNER, game, step=1)
+    first = await service.dictate(OWNER, game, step=0)
+    second = await service.dictate(OWNER, game, step=1)
 
     assert "Ход 1" in first.text
     assert "дальше" in first.text
@@ -393,7 +393,7 @@ async def test_an_open_dictation_does_not_stop_the_analysis_from_finishing(
     game = finished_game(session_factory, moves=LONG_QUIET_GAME, status=GameStatus.RESIGNED)
     partial = await service.answer(OWNER, game, ReviewRequest(ReviewQuestion.MISTAKE_COUNT))
     assert "продолжить разбор" in partial.text
-    service.dictate(OWNER, game, step=0)
+    await service.dictate(OWNER, game, step=0)
 
     continued = await service.answer(OWNER, game, ReviewRequest(ReviewQuestion.CONTINUE))
 
@@ -409,8 +409,8 @@ async def test_a_stored_cursor_lets_a_new_session_continue_the_dictation(
     moves = ("g1f3", "g8f6", "f3g1", "f6g8") * 3
     service = ReviewService(session_factory, FakeEngine(), offline_settings)
     game = finished_game(session_factory, moves=moves)
-    service.dictate(OWNER, game, step=0)
-    service.dictate(OWNER, game, step=1)
+    await service.dictate(OWNER, game, step=0)
+    await service.dictate(OWNER, game, step=1)
 
     # A fresh service stands for the next Alice session: nothing is carried over.
     resumed = ReviewService(session_factory, FakeEngine(), offline_settings)
@@ -517,7 +517,7 @@ async def test_a_game_that_started_mid_way_keeps_its_own_move_numbers(
         )
 
     summary = await service.answer(OWNER, game, ReviewRequest(ReviewQuestion.SUMMARY))
-    dictated = service.dictate(OWNER, game, step=0)
+    dictated = await service.dictate(OWNER, game, step=0)
 
     assert "Перелом — ход 3," in summary.text
     assert "Ход 3" in dictated.text
@@ -892,7 +892,7 @@ async def test_review_stops_within_wall_clock_budget_and_reuses_best_move(
 
     step_service = ReviewService(session_factory, StepEngine(scores={"d2d4": 250}, default=0), offline_settings)
     dictated_game = finished_game(session_factory)
-    step_service.dictate(OWNER, dictated_game, step=0)
+    await step_service.dictate(OWNER, dictated_game, step=0)
     first_partial = await step_service.answer(OWNER, dictated_game, ReviewRequest(ReviewQuestion.MISTAKE_COUNT))
     assert "продолжить разбор" in first_partial.text
     clock[0] = 0.0
@@ -1170,10 +1170,13 @@ async def test_review_precomputer_coordinates_with_foreground_and_skips_test_tra
         def end_foreground(self, owner_key: str, game_id: str) -> None:
             pass
 
+        def ply_version(self, owner_key: str, game_id: str) -> int:
+            return 0
+
         def begin_ply(self, owner_key: str, game_id: str, ply: int) -> asyncio.Event | None:
             return None
 
-        def end_ply(self, owner_key: str, game_id: str, ply: int) -> None:
+        def end_ply(self, owner_key: str, game_id: str, ply: int, *, saved: bool = False) -> None:
             pass
 
     busy_engine = FakeEngine(analysis_error=EngineUnavailableError("busy"))
@@ -1433,8 +1436,8 @@ async def test_pure_dictation_continue_skips_analysis_and_repeat_or_next_preserv
     engine = FakeEngine()
     service = ReviewService(session_factory, engine, offline_settings)
     long_game = finished_game(session_factory, moves=LONG_QUIET_GAME, status=GameStatus.RESIGNED)
-    service.dictate(OWNER, long_game, step=0)
-    service.dictate(OWNER, long_game, step=1)
+    await service.dictate(OWNER, long_game, step=0)
+    await service.dictate(OWNER, long_game, step=1)
 
     resumed = await service.answer(OWNER, long_game, ReviewRequest(ReviewQuestion.CONTINUE))
     assert "Ход 4" in resumed.text
@@ -1555,3 +1558,28 @@ async def test_alice_session_state_binds_review_question_to_reviewed_game_and_br
     alice_resp = _compose(make_req(g_a.id, {}), confirmed_branch, offline_settings.identity_salt)
     assert alice_resp.user_state_update is not None
     assert alice_resp.user_state_update.game_id == confirmed_branch.turn.game_id
+
+
+async def test_concurrent_start_branch_with_same_request_creates_one_game(
+    session_factory: sessionmaker[Session],
+    offline_settings: Settings,
+) -> None:
+    """Blocking #2: concurrent or retried start_branch with the same RequestContext creates one branch."""
+    finished = finished_game(session_factory)
+    service = ReviewService(session_factory, FakeEngine(scores={"d2d4": 250}, default=0), offline_settings)
+    req = context(77)
+
+    (first_id, first_speech), (second_id, second_speech) = await asyncio.gather(
+        service.start_branch(OWNER, finished, request=req),
+        service.start_branch(OWNER, finished, request=req),
+    )
+    replayed_id, replayed_speech = await service.start_branch(OWNER, finished, request=req)
+
+    assert first_id is not None
+    assert first_id == second_id == replayed_id
+    assert first_speech == second_speech == replayed_speech
+    with session_scope(session_factory) as session:
+        from sqlalchemy import text
+
+        count = session.execute(text("SELECT COUNT(*) FROM games WHERE mode = 'training'")).scalar_one()
+    assert count == 1

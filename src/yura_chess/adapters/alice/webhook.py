@@ -175,7 +175,7 @@ def build_router() -> APIRouter:
                                 today_msk, today_daily_id = conversation.today_daily_target()
                             else:
                                 fallback_payload = variant_response.model_dump_json(exclude_none=True)
-                        chosen_payload = conversation.store_response_with_prompts(
+                        chosen_payload = await conversation.store_response_with_prompts(
                             owner,
                             context,
                             response_payload,
@@ -276,7 +276,7 @@ async def _handle(
         traffic_source=traffic_source(payload.user_id, payload.session.session_id, payload.request.command),
     )
     try:
-        cached = conversation.cached_response(owner, context)
+        cached = await conversation.cached_response(owner, context)
         if cached is not None:
             return AliceResponse.model_validate_json(cached), None, owner, context
         reply = await conversation.handle(
@@ -297,7 +297,7 @@ async def _handle(
         PuzzleAttemptRevisionConflictError,
     ):
         logger.info("concurrent alice request lost an optimistic-lock race")
-        return _plain(payload, "Позиция уже изменилась. Повторите команду, пожалуйста."), None, None, None
+        return _plain(payload, "Позиция уже изменилась. Повторите команду, пожалуйста."), None, owner, context
     except LookupError:
         # A foreign or stale game_id must not reveal whether that game exists.
         reply = await conversation.handle(owner, "", context, ConversationState())

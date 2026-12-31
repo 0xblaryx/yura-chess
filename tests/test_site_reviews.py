@@ -98,11 +98,11 @@ def test_review_submission_rejects_invalid_requests(
 def test_review_storage_failure_preserves_the_escaped_draft(
     offline_settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def fail(*args: object) -> None:
+    async def fail(*args: object, **kwargs: object) -> None:
         raise SQLAlchemyError("database fail")
 
     app = create_app(offline_settings)
-    monkeypatch.setattr("yura_chess.adapters.site_reviews.session_scope", fail)
+    monkeypatch.setattr("yura_chess.adapters.site_reviews.run_transaction", fail)
     app.state.session_factory = object()
     response = TestClient(app).post("/reviews/submit", data={"message": "</textarea><b>Отзыв</b>"})
 

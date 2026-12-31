@@ -60,7 +60,9 @@ rollback() {
   # A migration that already ran stays applied: every migration is backwards compatible by one release.
   [[ -n "$RUNNING_IMAGE" && "$RUNNING_IMAGE" != "$YURA_CHESS_IMAGE" ]] || return 0
   echo "==> rolling back to $RUNNING_IMAGE" >&2
-  YURA_CHESS_IMAGE="$RUNNING_IMAGE" compose pull --quiet app
+  if ! YURA_CHESS_IMAGE="$RUNNING_IMAGE" compose pull --quiet app; then
+    echo "warning: failed to pull $RUNNING_IMAGE during rollback; attempting local image" >&2
+  fi
   YURA_CHESS_IMAGE="$RUNNING_IMAGE" compose up --detach --wait app || true
   if ! smoke; then
     echo "automatic rollback also failed health checks" >&2

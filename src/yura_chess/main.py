@@ -10,11 +10,11 @@ from time import monotonic
 from typing import Literal
 from zoneinfo import ZoneInfo
 
+import anyio
 from fastapi import FastAPI, Request, Response, status
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from starlette.concurrency import run_in_threadpool
 
 from yura_chess import __version__
 from yura_chess.adapters.alice.webhook import build_router as build_alice_router
@@ -71,6 +71,7 @@ from yura_chess.storage.database import (
     check_schema,
     create_database_engine,
     create_session_factory,
+    database_thread_limiter,
     session_scope,
 )
 from yura_chess.storage.feedback_repository import ClickSource, FeedbackRepository
@@ -113,7 +114,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     review_precomputer.start()
     app.state.dashboard_precomputed = {}
     try:
-        app.state.dashboard_precomputed = await run_in_threadpool(_purge_retained_data, app)
+        app.state.dashboard_precomputed = await anyio.to_thread.run_sync(
+            _purge_retained_data, app, limiter=database_thread_limiter(app.state.session_factory)
+        )
     except Exception:  # noqa: BLE001 - maintenance failure must not block game startup
         logger.exception("initial maintenance failed")
     maintenance = asyncio.create_task(_maintenance_loop(app))
@@ -136,7 +139,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 async def _maintenance_loop(app: FastAPI) -> None:
     while True:
         try:
-            precomputed = await run_in_threadpool(_purge_retained_data, app)
+            precomputed = await anyio.to_thread.run_sync(
+                _purge_retained_data, app, limiter=database_thread_limiter(app.state.session_factory)
+            )
             if precomputed:
                 app.state.dashboard_precomputed = precomputed
         except Exception:  # noqa: BLE001 - maintenance failure must not stop games
@@ -216,7 +221,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if cached is not None and monotonic() - cached[0] < DASHBOARD_CACHE_SECONDS:
                 return snapshot
             try:
-                snapshot = await asyncio.wait_for(run_in_threadpool(load), timeout=DASHBOARD_REFRESH_TIMEOUT_SECONDS)
+                snapshot = await asyncio.wait_for(
+                    anyio.to_thread.run_sync(load, limiter=database_thread_limiter(app.state.session_factory)),
+                    timeout=DASHBOARD_REFRESH_TIMEOUT_SECONDS,
+                )
             except TimeoutError:
                 logger.warning("dashboard snapshot %s/%s refresh timed out", source, period)
                 if snapshot is not None:
@@ -333,7 +341,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         purpose = request.headers.get("sec-purpose", request.headers.get("purpose", ""))
         if request.method == "GET" and "prefetch" not in purpose.lower():
             try:
-                await run_in_threadpool(record)
+                await anyio.to_thread.run_sync(record, limiter=database_thread_limiter(app.state.session_factory))
             except Exception:
                 logger.exception("review link tracking is unavailable")
         return RedirectResponse(
@@ -373,7 +381,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/health/ready", response_model=HealthResponse, tags=["health"])
     async def health_ready(response: Response) -> HealthResponse:
-        database = await run_in_threadpool(_database_component, app)
+        database = await anyio.to_thread.run_sync(
+            _database_component,
+            app,
+            limiter=database_thread_limiter(getattr(app.state, "session_factory", None)),
+        )
         engine = _engine_component(app)
         # With no ready worker every turn answers "still thinking", so such an
         # instance has to leave rotation instead of accepting traffic.

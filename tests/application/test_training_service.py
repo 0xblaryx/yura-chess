@@ -113,21 +113,104 @@ async def test_trainer_is_switched_on_only_by_an_explicit_command(
     assert load(session_factory, started.state.game_id or "").mode is GameMode.TRAINING
 
 
-@pytest.mark.parametrize("utterance", ["выключи режим тренера", "отключи режим тренера"])
+@pytest.mark.parametrize(
+    "utterance",
+    [
+        "выключи режим тренера",
+        "отключи режим тренера",
+        "не будь тренером",
+        "не тренируй меня",
+        "не надо тренировать",
+        "не включай режим тренера",
+        "не включай тренера",
+        "выключи подсказки",
+        "отключи подсказки",
+        "убери подсказки",
+        "хватит подсказок",
+    ],
+)
 async def test_disabling_the_trainer_turns_it_off_rather_than_on(
     utterance: str,
     session_factory: sessionmaker[Session],
     offline_settings: Settings,
 ) -> None:
+    board = chess.Board()
+    assert route(utterance, board).training == TrainingRequest(TrainingQuestion.DISABLE)
+
+    conversation = ConversationService(session_factory, FakeEngine(), offline_settings)
+    started = await conversation.handle(OWNER, "", context(1))
+    # In an honest game, refusing coaching keeps the game honest and never enables or offers the trainer.
+    refused = await conversation.handle(OWNER, utterance, context(2), started.state)
+    assert load(session_factory, started.state.game_id or "").mode is GameMode.GAME
+    assert "Включить режим тренера" not in refused.speech.text
+
+    # In a training game, every refusal turns coaching off without advancing hint_stage.
+    enabled = await conversation.handle(OWNER, "включи режим тренера", context(3), refused.state)
+    assert load(session_factory, started.state.game_id or "").mode is GameMode.TRAINING
+
+    reply = await conversation.handle(OWNER, utterance, context(4), enabled.state)
+
+    stored = load(session_factory, started.state.game_id or "")
+    assert "тренера" in reply.speech.text
+    assert stored.mode is GameMode.GAME
+    assert stored.hint_stage == 0
+
+
+@pytest.mark.parametrize("utterance", ["не надо подсказок", "не подсказывай"])
+async def test_declined_hint_phrases_never_deliver_a_hint_or_advance_stage(
+    utterance: str,
+    session_factory: sessionmaker[Session],
+    offline_settings: Settings,
+) -> None:
+    assert route(utterance, chess.Board()).training is None
+
     conversation = ConversationService(session_factory, FakeEngine(), offline_settings)
     started = await conversation.handle(OWNER, "", context(1))
     enabled = await conversation.handle(OWNER, "включи режим тренера", context(2), started.state)
-    assert load(session_factory, started.state.game_id or "").mode is GameMode.TRAINING
 
     reply = await conversation.handle(OWNER, utterance, context(3), enabled.state)
 
-    assert "тренера" in reply.speech.text
-    assert load(session_factory, started.state.game_id or "").mode is GameMode.GAME
+    assert "Подсказка:" not in reply.speech.text
+    assert load(session_factory, started.state.game_id or "").hint_stage == 0
+
+
+@pytest.mark.parametrize(
+    ("utterance", "expected"),
+    [
+        ("будь тренером", TrainingQuestion.ENABLE),
+        ("побудь тренером", TrainingQuestion.ENABLE),
+        ("тренируй меня", TrainingQuestion.ENABLE),
+        ("потренируй меня", TrainingQuestion.ENABLE),
+        ("включи режим тренера", TrainingQuestion.ENABLE),
+        ("не могу играть без подсказок включи режим тренера", TrainingQuestion.ENABLE),
+        ("не подскажешь ход", TrainingQuestion.HINT),
+        ("мне надо подсказку", TrainingQuestion.HINT),
+        ("мне нужно подсказать ход", TrainingQuestion.HINT),
+        ("почему ты не подсказываешь", TrainingQuestion.HINT),
+        ("А почему ты не подсказываешь?", TrainingQuestion.HINT),
+        ("Юра, почему ты не подсказываешь?", TrainingQuestion.HINT),
+    ],
+)
+async def test_positive_trainer_and_polite_hint_phrases_still_route_correctly(
+    utterance: str,
+    expected: TrainingQuestion,
+    session_factory: sessionmaker[Session],
+    offline_settings: Settings,
+) -> None:
+    assert route(utterance, chess.Board()).training == TrainingRequest(expected)
+
+    conversation = ConversationService(session_factory, FakeEngine(scores={"e2e4": 120}), offline_settings)
+    started = await conversation.handle(OWNER, "", context(1))
+    game_id = started.state.game_id or ""
+    if expected is TrainingQuestion.ENABLE:
+        reply = await conversation.handle(OWNER, utterance, context(2), started.state)
+        assert load(session_factory, game_id).mode is GameMode.TRAINING
+        assert "Включаю режим тренера" in reply.speech.text
+    else:
+        enabled = await conversation.handle(OWNER, "включи режим тренера", context(2), started.state)
+        reply = await conversation.handle(OWNER, utterance, context(3), enabled.state)
+        assert load(session_factory, game_id).mode is GameMode.TRAINING
+        assert "Подсказка:" in reply.speech.text
 
 
 async def test_advice_in_an_honest_game_offers_the_trainer_without_answering(
@@ -502,7 +585,7 @@ async def test_a_taken_back_move_is_no_longer_reported_as_a_mistake(
     moved = await conversation.handle(OWNER, "пешка а два а три", context(1), ConversationState(game_id=game_id))
     await conversation.handle(OWNER, "вернуть ход", context(2), moved.state)
 
-    assert service.last_mistake(OWNER, load(session_factory, game_id)) is None
+    assert await service.last_mistake(OWNER, load(session_factory, game_id)) is None
 
 
 @pytest.mark.parametrize("error", [EngineUnavailableError("busy"), EngineSearchTimeoutError("slow")])

@@ -39,9 +39,9 @@ from yura_chess.domain.results import (
     final_outcome,
 )
 from yura_chess.engine.stockfish import EngineSearchTimeoutError, EngineUnavailableError
-from yura_chess.storage.database import run_transaction_with_deadlock_retry, session_scope
+from yura_chess.storage.database import run_transaction
 from yura_chess.storage.feedback_repository import FeedbackRepository
-from yura_chess.storage.game_repository import GameRepository
+from yura_chess.storage.game_repository import GameRepository, RevisionConflictError
 from yura_chess.storage.models import RequestReplayRow
 from yura_chess.storage.preferences_repository import PreferencesRepository
 from yura_chess.storage.usage_repository import UsageRepository
@@ -51,6 +51,8 @@ logger = logging.getLogger(__name__)
 
 # A level change is not a turn, so nothing may later resume it as one.
 _LEVEL_CHANGE_KIND = "level_change"
+_REVISION_CONFLICT_KIND = "revision_conflict"
+_REVISION_CONFLICT_PAYLOAD = json.dumps({"kind": _REVISION_CONFLICT_KIND}, separators=(",", ":"))
 
 
 class MoveSearch(Protocol):
@@ -123,6 +125,17 @@ class RequestContext:
     traffic_source: Literal["real", "test"] = "real"
 
 
+@dataclass(frozen=True, slots=True)
+class _PreparedMove:
+    state: GameState | None = None
+    terminal_result: TurnResult | None = None
+    token: str | None = None
+    player_move: str | None = None
+    observed: int | None = None
+    owed: bool = False
+    revision_conflict: bool = False
+
+
 def _preferred_skill_level(session: Session, preferences: PlayerPreferences, default: int) -> int:
     if preferences.engine_skill_level is not None:
         return preferences.engine_skill_level
@@ -176,7 +189,7 @@ class GameService:
     ) -> TurnResult:
         """Create a game; when the player takes Black the engine opens the position."""
 
-        def prepare(session: Session) -> GameState | TurnResult:
+        def prepare(session: Session, *, allow_fresh_retry: bool) -> GameState | TurnResult | None:
             repository = GameRepository(session)
             replay, created = self._claim(repository, request, owner_key)
             if created:
@@ -197,14 +210,23 @@ class GameService:
                 # A retried start must reuse the game the first delivery created.
                 if replay.response_payload is not None:
                     return TurnResult.from_payload(replay.response_payload)
+                if allow_fresh_retry:
+                    return None
                 if replay.game_id is None:
                     raise LookupError("claimed start request has neither a response nor a game")
                 state = repository.load(replay.game_id, owner_key)
-            if not self._engine_to_move(state):
+            if not self.engine_to_move(state):
                 return self._finalize(repository, replay, TurnResult.from_state(state, TurnStatus.OK))
             return state
 
-        prepared = run_transaction_with_deadlock_retry(self._session_factory, prepare)
+        prepared = await run_transaction(
+            self._session_factory, lambda session: prepare(session, allow_fresh_retry=True), retry_deadlock=True
+        )
+        if prepared is None:
+            prepared = await run_transaction(
+                self._session_factory, lambda session: prepare(session, allow_fresh_retry=False), retry_deadlock=True
+            )
+        assert prepared is not None
         if isinstance(prepared, TurnResult):
             return prepared
         state = prepared
@@ -228,18 +250,24 @@ class GameService:
         detail: str | None = None,
     ) -> TurnResult:
         """Report the position, resuming an engine reply that a previous request left owed."""
-        with session_scope(self._session_factory) as session:
+
+        def prepare(session: Session) -> GameState | TurnResult:
             repository = GameRepository(session)
             state = repository.load(game_id, owner_key)
             replay, created = self._claim(repository, request, owner_key, game_id)
             if not created and replay.response_payload is not None:
                 return TurnResult.from_payload(replay.response_payload)
-            if not self._engine_to_move(state):
+            if not self.engine_to_move(state):
                 return self._finalize(repository, replay, TurnResult.from_state(state, TurnStatus.OK, detail=detail))
-            pending = state.pending_engine_turn
+            return state
+
+        prepared = await run_transaction(self._session_factory, prepare)
+        if isinstance(prepared, TurnResult):
+            return prepared
+        pending = prepared.pending_engine_turn
         return await self._play_engine_move(
             owner_key,
-            state,
+            prepared,
             token=pending.token if pending else None,
             player_move=pending.player_move_uci if pending else None,
             request=request,
@@ -247,36 +275,43 @@ class GameService:
             detail=detail,
         )
 
-    def load_game(self, owner_key: str, game_id: str) -> GameState:
+    async def load_game(self, owner_key: str, game_id: str) -> GameState:
         """Load the current owner-scoped state without claiming or mutating a request."""
-        with session_scope(self._session_factory) as session:
-            return GameRepository(session).load(game_id, owner_key)
+        return await run_transaction(
+            self._session_factory, lambda session: GameRepository(session).load(game_id, owner_key)
+        )
 
-    def find_latest_active_game(self, owner_key: str) -> GameState | None:
+    async def find_latest_active_game(self, owner_key: str) -> GameState | None:
         """Find the unfinished game most recently advanced by this player."""
-        with session_scope(self._session_factory) as session:
-            return GameRepository(session).find_latest_active(owner_key)
+        return await run_transaction(
+            self._session_factory, lambda session: GameRepository(session).find_latest_active(owner_key)
+        )
 
-    def find_latest_game(self, owner_key: str) -> GameState | None:
+    async def find_latest_game(self, owner_key: str) -> GameState | None:
         """Find the most recent game of this player, finished ones included."""
-        with session_scope(self._session_factory) as session:
-            return GameRepository(session).find_latest(owner_key)
+        return await run_transaction(
+            self._session_factory, lambda session: GameRepository(session).find_latest(owner_key)
+        )
 
-    def find_latest_finished_game(self, owner_key: str) -> GameState | None:
+    async def find_latest_finished_game(self, owner_key: str) -> GameState | None:
         """Find the latest game that can be reviewed."""
-        with session_scope(self._session_factory) as session:
-            return GameRepository(session).find_latest_finished(owner_key)
+        return await run_transaction(
+            self._session_factory, lambda session: GameRepository(session).find_latest_finished(owner_key)
+        )
 
-    def preferred_skill_level(self, owner_key: str) -> int:
-        with session_scope(self._session_factory) as session:
+    async def preferred_skill_level(self, owner_key: str) -> int:
+        def load(session: Session) -> int:
             profile = PreferencesRepository(session).load(owner_key)
             return _preferred_skill_level(session, profile, self._default_engine.skill_level)
 
-    def player_record(self, owner_key: str) -> PlayerRecord:
-        with session_scope(self._session_factory) as session:
+        return await run_transaction(self._session_factory, load)
+
+    async def player_record(self, owner_key: str) -> PlayerRecord:
+        def load(session: Session) -> tuple[list[GameState], int]:
             repository = GameRepository(session)
-            games = repository.find_played_out(owner_key)
-            moves = repository.player_move_count(owner_key)
+            return repository.find_played_out(owner_key), repository.player_move_count(owner_key)
+
+        games, moves = await run_transaction(self._session_factory, load)
         wins = losses = draws = 0
         strongest_win: int | None = None
         for game in games:
@@ -292,19 +327,21 @@ class GameService:
                 losses += 1
         return PlayerRecord(wins, losses, draws, strongest_win, moves)
 
-    def request_was_seen(self, owner_key: str, request: RequestContext) -> bool:
+    async def request_was_seen(self, owner_key: str, request: RequestContext) -> bool:
         """Check a replay key before conversation-only behavior can bypass it."""
-        with session_scope(self._session_factory) as session:
-            return GameRepository(session).request_was_seen(
+        return await run_transaction(
+            self._session_factory,
+            lambda session: GameRepository(session).request_was_seen(
                 request.skill_id,
                 request.session_id,
                 request.message_id,
                 request.fingerprint,
                 owner_key,
-            )
+            ),
+        )
 
-    def cached_alice_response(self, owner_key: str, request: RequestContext) -> str | None:
-        with session_scope(self._session_factory) as session:
+    async def cached_alice_response(self, owner_key: str, request: RequestContext) -> str | None:
+        def load(session: Session) -> str | None:
             replay = GameRepository(session).get_request_replay(
                 request.skill_id,
                 request.session_id,
@@ -314,7 +351,9 @@ class GameService:
             )
             return replay.alice_response_payload if replay is not None else None
 
-    def store_alice_response(
+        return await run_transaction(self._session_factory, load)
+
+    async def store_alice_response(
         self,
         owner_key: str,
         request: RequestContext,
@@ -322,7 +361,7 @@ class GameService:
         game_id: str | None,
         review_requested: bool = False,
     ) -> str:
-        return self.store_alice_response_with_prompts(
+        return await self.store_alice_response_with_prompts(
             owner_key,
             request,
             response_payload,
@@ -330,7 +369,7 @@ class GameService:
             review_requested=review_requested,
         )
 
-    def store_alice_response_with_review_prompt(
+    async def store_alice_response_with_review_prompt(
         self,
         owner_key: str,
         request: RequestContext,
@@ -338,7 +377,7 @@ class GameService:
         prompted_response_payload: str,
         game_id: str | None,
     ) -> bool:
-        chosen = self.store_alice_response_with_prompts(
+        chosen = await self.store_alice_response_with_prompts(
             owner_key,
             request,
             response_payload,
@@ -347,7 +386,7 @@ class GameService:
         )
         return chosen == prompted_response_payload
 
-    def store_alice_response_with_prompts(
+    async def store_alice_response_with_prompts(
         self,
         owner_key: str,
         request: RequestContext,
@@ -363,7 +402,8 @@ class GameService:
         fallback_payload: str | None = None,
     ) -> str:
         """Atomically choose and persist one Alice response without overwriting a rival delivery."""
-        with session_scope(self._session_factory) as session:
+
+        def store(session: Session) -> str:
             repository = GameRepository(session)
             replay, _ = self._claim(repository, request, owner_key, game_id)
             existing = repository.read_locked_alice_response(
@@ -399,20 +439,22 @@ class GameService:
                 chosen = fallback_payload
             return repository.store_alice_response(replay, chosen, game_id)
 
-    def set_level(self, owner_key: str, game_id: str, skill_level: int, request: RequestContext) -> LevelChange:
+        return await run_transaction(self._session_factory, store)
+
+    async def set_level(self, owner_key: str, game_id: str, skill_level: int, request: RequestContext) -> LevelChange:
         def change_level(session: Session) -> LevelChange:
             repository = GameRepository(session)
             preferences = PreferencesRepository(session)
             profile = preferences.load(owner_key, for_update=True)
             replay, created = self._claim(repository, request, owner_key)
             if not created:
-                stored = _stored_level_change(replay)
+                stored = stored_level_change(replay)
                 if stored is not None:
                     return stored
             state = repository.load(game_id, owner_key)
             if state.status is not GameStatus.ACTIVE:
                 change = LevelChange.from_state(LevelChangeStatus.NEXT_GAME, skill_level, state)
-            elif self._engine_to_move(state):
+            elif self.engine_to_move(state):
                 # A revision bump now would make the running search abandon its move.
                 change = LevelChange.from_state(LevelChangeStatus.ENGINE_TO_MOVE, state.engine.skill_level, state)
             elif state.engine.skill_level == skill_level:
@@ -425,11 +467,12 @@ class GameService:
             repository.store_response(replay, change.to_payload())
             return change
 
-        return run_transaction_with_deadlock_retry(self._session_factory, change_level)
+        return await run_transaction(self._session_factory, change_level, retry_deadlock=True)
 
-    def replayed_level_change(self, owner_key: str, request: RequestContext) -> LevelChange | None:
+    async def replayed_level_change(self, owner_key: str, request: RequestContext) -> LevelChange | None:
         """Return an exact stored level answer before routing can reinterpret it."""
-        with session_scope(self._session_factory) as session:
+
+        def load(session: Session) -> LevelChange | None:
             replay = GameRepository(session).get_request_replay(
                 request.skill_id,
                 request.session_id,
@@ -437,7 +480,9 @@ class GameService:
                 request.fingerprint,
                 owner_key,
             )
-            return _stored_level_change(replay) if replay is not None else None
+            return stored_level_change(replay) if replay is not None else None
+
+        return await run_transaction(self._session_factory, load)
 
     async def resume_request(
         self,
@@ -448,7 +493,8 @@ class GameService:
         detail: str | None = None,
     ) -> TurnResult | None:
         """Resume a claimed turn before state-dependent speech routing can reinterpret it."""
-        with session_scope(self._session_factory) as session:
+
+        def prepare(session: Session) -> GameState | TurnResult | None:
             repository = GameRepository(session)
             replay = repository.get_request_replay(
                 request.skill_id,
@@ -464,9 +510,32 @@ class GameService:
             if replay.game_id is None:
                 return None
             state = repository.load(replay.game_id, owner_key)
-            if not self._engine_to_move(state):
+            if not self.engine_to_move(state):
                 return self._finalize(repository, replay, TurnResult.from_state(state, TurnStatus.OK, detail=detail))
-            pending = state.pending_engine_turn
+            return state
+
+        prepared = await run_transaction(self._session_factory, prepare)
+        if prepared is None or isinstance(prepared, TurnResult):
+            return prepared
+        return await self.resume_state(
+            owner_key,
+            prepared,
+            request,
+            settles_owed_reply=settles_owed_reply,
+            detail=detail,
+        )
+
+    async def resume_state(
+        self,
+        owner_key: str,
+        state: GameState,
+        request: RequestContext,
+        *,
+        settles_owed_reply: bool = False,
+        detail: str | None = None,
+    ) -> TurnResult:
+        """Finish an owed engine turn for a state already verified as pending."""
+        pending = state.pending_engine_turn
         # A timed-out move retry still owes confirmation of the player's move; a
         # continuation retry («продолжить» / «вернуться к партии») settles an
         # earlier owed reply without re-announcing the old move.
@@ -486,78 +555,129 @@ class GameService:
         game_id: str,
         move_uci: str,
         request: RequestContext,
+        *,
+        expected_revision: int | None = None,
     ) -> TurnResult:
-        terminal_result: TurnResult | None = None
-        token: str | None = None
-        player_move: str | None = None
-        owed = False
-        with session_scope(self._session_factory) as session:
+        def prepare(session: Session, *, allow_fresh_retry: bool) -> _PreparedMove | None:
             repository = GameRepository(session)
-            state = repository.load(game_id, owner_key)
             replay, created = self._claim(repository, request, owner_key, game_id)
-            if not created and replay.response_payload is not None:
-                return TurnResult.from_payload(replay.response_payload)
+            if not created:
+                if is_stored_revision_conflict(replay):
+                    return _PreparedMove(revision_conflict=True)
+                if replay.response_payload is not None:
+                    return _PreparedMove(terminal_result=TurnResult.from_payload(replay.response_payload))
+                if allow_fresh_retry:
+                    # A duplicate Transaction A that lost the insert race may hold a
+                    # REPEATABLE READ snapshot predating the winner's commit; reopen
+                    # a fresh transaction so `games`, `game_moves`, and
+                    # `pending_engine_turns` all reflect what the winner committed.
+                    return None
+            state = repository.load(game_id, owner_key, for_update=expected_revision is not None and created)
+
+            if created and expected_revision is not None and state.revision != expected_revision:
+                # Persist the conflict verdict on this replay key so an identical
+                # redelivery replays the rejection instead of committing the move.
+                repository.store_response(replay, _REVISION_CONFLICT_PAYLOAD, game_id)
+                return _PreparedMove(state=state, revision_conflict=True)
 
             # Which ply the optional observer is owed. Re-observation is safe:
             # checkpoints are idempotent, and a retry may be the first request
             # that survives long enough to schedule it.
-            observed: int | None = None
-            if self._engine_to_move(state):
+            if self.engine_to_move(state):
                 # An earlier move of this game is still owed an answer. Resume it
                 # rather than push a second move onto the same position.
                 pending = state.pending_engine_turn
                 token = pending.token if pending else None
                 player_move = pending.player_move_uci if pending else None
                 observed = len(state.moves) - 1 if player_move is not None else None
-                owed = player_move is not None
-            else:
-                if state.status is not GameStatus.ACTIVE:
-                    return self._finalize(
-                        repository, replay, TurnResult.from_state(state, TurnStatus.GAME_ALREADY_FINISHED)
-                    )
-                board = state.board()
-                rejection = self._reject_move(state, board, move_uci)
-                if rejection is not None:
-                    return self._finalize(repository, replay, rejection)
-
-                board.push(chess.Move.from_uci(move_uci))
-                outcome = automatic_outcome(board)
-                player_move = move_uci
-                if outcome is not None:
-                    # The player ended the game: there is no engine reply to owe.
-                    state = repository.append_moves(
-                        game_id, owner_key, state.revision, (move_uci,), status=GameStatus.FINISHED
-                    )
-                else:
-                    token = str(uuid.uuid4())
-                    state = repository.begin_engine_turn(game_id, owner_key, state.revision, move_uci, token)
-                observed = len(state.moves) - 1
-                assert state.last_player_move_at is not None
-                UsageRepository(session).mark_player_move(
-                    usage_request_key(request.skill_id, request.session_id, request.message_id),
-                    owner_key,
-                    state.last_player_move_at,
+                return _PreparedMove(
+                    state=state,
+                    token=token,
+                    player_move=player_move,
+                    observed=observed,
+                    owed=player_move is not None and (created or player_move != move_uci),
                 )
-                if outcome is not None:
-                    result = TurnResult.from_state(
-                        state, TurnStatus.GAME_OVER, board=board, player_move=move_uci, outcome=outcome
-                    )
-                    terminal_result = self._finalize(repository, replay, result)
-        if terminal_result is not None:
-            if player_move is not None and observed is not None:
-                self._schedule_observe(owner_key, state, observed, player_move)
+
+            if state.status is not GameStatus.ACTIVE:
+                return _PreparedMove(
+                    state=state,
+                    terminal_result=self._finalize(
+                        repository, replay, TurnResult.from_state(state, TurnStatus.GAME_ALREADY_FINISHED)
+                    ),
+                )
+            board = state.board()
+            rejection = self._reject_move(state, board, move_uci)
+            if rejection is not None:
+                return _PreparedMove(state=state, terminal_result=self._finalize(repository, replay, rejection))
+
+            board.push(chess.Move.from_uci(move_uci))
+            outcome = automatic_outcome(board)
+            new_token: str | None = None
+            if outcome is not None:
+                # The player ended the game: there is no engine reply to owe.
+                state = repository.append_moves(
+                    game_id, owner_key, state.revision, (move_uci,), status=GameStatus.FINISHED
+                )
+            else:
+                new_token = str(uuid.uuid4())
+                state = repository.begin_engine_turn(game_id, owner_key, state.revision, move_uci, new_token)
+            observed = len(state.moves) - 1
+            assert state.last_player_move_at is not None
+            UsageRepository(session).mark_player_move(
+                usage_request_key(request.skill_id, request.session_id, request.message_id),
+                owner_key,
+                state.last_player_move_at,
+            )
+            if outcome is not None:
+                result = TurnResult.from_state(
+                    state, TurnStatus.GAME_OVER, board=board, player_move=move_uci, outcome=outcome
+                )
+                return _PreparedMove(
+                    state=state,
+                    terminal_result=self._finalize(repository, replay, result),
+                    player_move=move_uci,
+                    observed=observed,
+                )
+            return _PreparedMove(
+                state=state,
+                token=new_token,
+                player_move=move_uci,
+                observed=observed,
+            )
+
+        prepared = await run_transaction(
+            self._session_factory, lambda session: prepare(session, allow_fresh_retry=True)
+        )
+        if prepared is None:
+            prepared = await run_transaction(
+                self._session_factory, lambda session: prepare(session, allow_fresh_retry=False)
+            )
+        assert prepared is not None
+        if prepared.revision_conflict:
+            raise RevisionConflictError(f"game {game_id} changed before move {move_uci} could be applied")
+        if prepared.terminal_result is not None:
+            if prepared.state is not None and prepared.player_move is not None and prepared.observed is not None:
+                self._schedule_observe(owner_key, prepared.state, prepared.observed, prepared.player_move)
                 await asyncio.sleep(0)
-            return terminal_result
-        if player_move is not None and observed is not None:
-            self._schedule_observe(owner_key, state, observed, player_move)
-        result = await self._play_engine_move(owner_key, state, token, player_move, request, owed)
+            return prepared.terminal_result
+        assert prepared.state is not None
+        if prepared.player_move is not None and prepared.observed is not None:
+            self._schedule_observe(owner_key, prepared.state, prepared.observed, prepared.player_move)
+        result = await self._play_engine_move(
+            owner_key,
+            prepared.state,
+            prepared.token,
+            prepared.player_move,
+            request,
+            prepared.owed,
+        )
         # Give a fast observer one event-loop turn to persist its checkpoint,
         # without waiting for slow analysis before answering Alice.
         await asyncio.sleep(0)
         return result
 
     async def resign(self, owner_key: str, game_id: str, request: RequestContext) -> TurnResult:
-        with session_scope(self._session_factory) as session:
+        def apply(session: Session) -> TurnResult:
             repository = GameRepository(session)
             state = repository.load(game_id, owner_key)
             replay, created = self._claim(repository, request, owner_key, game_id)
@@ -577,9 +697,12 @@ class GameService:
             )
             return self._finalize(repository, replay, result)
 
+        return await run_transaction(self._session_factory, apply)
+
     async def claim_draw(self, owner_key: str, game_id: str, request: RequestContext) -> TurnResult:
         """The fifty-move and threefold draws apply only when the player demands them."""
-        with session_scope(self._session_factory) as session:
+
+        def apply(session: Session) -> TurnResult:
             repository = GameRepository(session)
             state = repository.load(game_id, owner_key)
             replay, created = self._claim(repository, request, owner_key, game_id)
@@ -598,6 +721,8 @@ class GameService:
             result = TurnResult.from_state(state, TurnStatus.GAME_OVER, outcome=GameOutcome(end))
             return self._finalize(repository, replay, result)
 
+        return await run_transaction(self._session_factory, apply)
+
     async def undo_turn(
         self,
         owner_key: str,
@@ -606,7 +731,8 @@ class GameService:
         full_moves: int = 1,
     ) -> TurnResult:
         """Take back complete player+engine turns, capped by available history."""
-        with session_scope(self._session_factory) as session:
+
+        def apply(session: Session) -> TurnResult:
             repository = GameRepository(session)
             state = repository.load(game_id, owner_key)
             replay, created = self._claim(repository, request, owner_key, game_id)
@@ -637,6 +763,8 @@ class GameService:
                 replay,
                 TurnResult.from_state(state, TurnStatus.OK, detail=str(undone)),
             )
+
+        return await run_transaction(self._session_factory, apply)
 
     async def _observe(self, owner_key: str, state: GameState, ply: int, move_uci: str) -> None:
         """Let the observer value the move; its failure never costs the turn."""
@@ -685,13 +813,16 @@ class GameService:
                 settles_owed_reply=settles_owed_reply,
             )
 
-        with session_scope(self._session_factory) as session:
+        def settle(session: Session) -> TurnResult:
             repository = GameRepository(session)
-            replay, _ = self._claim(repository, request, owner_key, state.id)
+            # Lock the replay row first so concurrent Transaction B workers for
+            # the same request serialize on it and the loser replays the winner's
+            # settled answer instead of failing with a revision conflict.
+            replay, _ = self._claim(repository, request, owner_key, state.id, for_update=True)
             if replay.response_payload is not None:
                 # A concurrent retry already settled this turn.
                 return TurnResult.from_payload(replay.response_payload)
-            current = repository.load(state.id, owner_key)
+            current = repository.load(state.id, owner_key, for_update=True)
             if current.revision != state.revision:
                 # Another writer moved the game on; report what is true now
                 # instead of applying a reply computed for a stale position. The
@@ -751,12 +882,36 @@ class GameService:
             )
             return self._finalize(repository, replay, result)
 
+        try:
+            return await run_transaction(self._session_factory, settle, retry_deadlock=True)
+        except RevisionConflictError:
+            # Defense-in-depth: if a rival settlement committed the same request
+            # key before our rollback, replay the winning result instead of failing.
+            def recover(session: Session) -> TurnResult | None:
+                replay = GameRepository(session).get_request_replay(
+                    request.skill_id,
+                    request.session_id,
+                    request.message_id,
+                    request.fingerprint,
+                    owner_key,
+                )
+                if replay is not None and replay.response_payload is not None:
+                    return TurnResult.from_payload(replay.response_payload)
+                return None
+
+            recovered = await run_transaction(self._session_factory, recover)
+            if recovered is not None:
+                return recovered
+            raise
+
     @staticmethod
     def _claim(
         repository: GameRepository,
         request: RequestContext,
         owner_key: str,
         game_id: str | None = None,
+        *,
+        for_update: bool = False,
     ) -> tuple[RequestReplayRow, bool]:
         return repository.record_request(
             request.skill_id,
@@ -766,6 +921,7 @@ class GameService:
             owner_key,
             game_id,
             request.traffic_source,
+            for_update=for_update,
         )
 
     @staticmethod
@@ -774,7 +930,7 @@ class GameService:
         return result
 
     @staticmethod
-    def _engine_to_move(state: GameState) -> bool:
+    def engine_to_move(state: GameState) -> bool:
         if state.status is not GameStatus.ACTIVE:
             return False
         board = state.board()
@@ -799,7 +955,17 @@ class GameService:
         return tuple(ply for ply in range(len(state.moves)) if ((ply % 2 == 0) is player_moves_first))
 
 
-def _stored_level_change(replay: RequestReplayRow) -> LevelChange | None:
+def is_stored_revision_conflict(replay: RequestReplayRow) -> bool:
+    if replay.response_payload is None:
+        return False
+    try:
+        payload = json.loads(replay.response_payload)
+    except (TypeError, json.JSONDecodeError):
+        return False
+    return isinstance(payload, dict) and payload.get("kind") == _REVISION_CONFLICT_KIND
+
+
+def stored_level_change(replay: RequestReplayRow) -> LevelChange | None:
     if replay.response_payload is None:
         return None
     try:

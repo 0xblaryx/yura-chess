@@ -4,7 +4,6 @@ from urllib.parse import parse_qs
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse
 from sqlalchemy.exc import SQLAlchemyError
-from starlette.concurrency import run_in_threadpool
 
 from yura_chess.presentation.website import (
     REVIEW_MESSAGE_MAX_LENGTH,
@@ -12,7 +11,7 @@ from yura_chess.presentation.website import (
     REVIEW_SUBMITTED_PATH,
     render_reviews_page,
 )
-from yura_chess.storage.database import session_scope
+from yura_chess.storage.database import run_transaction
 from yura_chess.storage.feedback_repository import FeedbackRepository
 
 logger = logging.getLogger(__name__)
@@ -76,12 +75,11 @@ async def submit_website_review(request: Request) -> Response:
             message_invalid=True,
         )
 
-    def save() -> None:
-        with session_scope(request.app.state.session_factory) as session:
-            FeedbackRepository(session).record_website_review(int(rating) if rating else None, message)
-
     try:
-        await run_in_threadpool(save)
+        await run_transaction(
+            request.app.state.session_factory,
+            lambda session: FeedbackRepository(session).record_website_review(int(rating) if rating else None, message),
+        )
     except SQLAlchemyError as error:
         logger.warning("website review storage unavailable (%s)", type(error).__name__)
         return _review_error(503, "Не удалось сохранить отзыв. Попробуйте отправить его ещё раз.", message=message)

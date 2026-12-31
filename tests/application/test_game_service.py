@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
+from dataclasses import replace
+from pathlib import Path
 
 import chess
 import pytest
@@ -600,7 +603,7 @@ async def test_a_level_change_keeps_the_position_and_bumps_the_revision(
     await subject.play_move(OWNER, game_id, "e2e4", request("m2"))
     before = load(session_factory, game_id)
 
-    change = subject.set_level(OWNER, game_id, 12, request("m3"))
+    change = await subject.set_level(OWNER, game_id, 12, request("m3"))
 
     after = load(session_factory, game_id)
     assert change.status is LevelChangeStatus.APPLIED
@@ -617,7 +620,7 @@ async def test_the_same_level_is_reported_rather_than_written_again(
     game_id = (await subject.start_game(OWNER, request("m1"), engine=EngineSettings(skill_level=7))).game_id
     before = load(session_factory, game_id)
 
-    change = subject.set_level(OWNER, game_id, 7, request("m2"))
+    change = await subject.set_level(OWNER, game_id, 7, request("m2"))
 
     assert change.status is LevelChangeStatus.UNCHANGED
     assert load(session_factory, game_id).revision == before.revision
@@ -631,7 +634,7 @@ async def test_a_level_change_waits_for_the_engine_opening_it_would_abandon(
     before = load(session_factory, started.game_id)
     assert before.pending_engine_turn is None
 
-    change = subject.set_level(OWNER, started.game_id, 12, request("m2"))
+    change = await subject.set_level(OWNER, started.game_id, 12, request("m2"))
 
     assert change.status is LevelChangeStatus.ENGINE_TO_MOVE
     assert load(session_factory, started.game_id).engine.skill_level == before.engine.skill_level
@@ -644,7 +647,7 @@ async def test_a_level_change_after_the_game_is_over_applies_to_the_next_game(
     game_id = (await subject.start_game(OWNER, request("m1"))).game_id
     await subject.resign(OWNER, game_id, request("m2"))
 
-    change = subject.set_level(OWNER, game_id, 12, request("m3"))
+    change = await subject.set_level(OWNER, game_id, 12, request("m3"))
 
     assert change.status is LevelChangeStatus.NEXT_GAME
     assert load(session_factory, game_id).engine.skill_level != 12
@@ -657,13 +660,13 @@ async def test_a_redelivered_level_change_returns_the_first_answer(
 ) -> None:
     subject = service(session_factory, FakeEngine())
     game_id = (await subject.start_game(OWNER, request("m1"))).game_id
-    first = subject.set_level(OWNER, game_id, 12, request("m2"))
-    latest = subject.set_level(OWNER, game_id, 9, request("m3"))
+    first = await subject.set_level(OWNER, game_id, 12, request("m2"))
+    latest = await subject.set_level(OWNER, game_id, 9, request("m3"))
 
-    again = subject.set_level(OWNER, game_id, 12, request("m2"))
+    again = await subject.set_level(OWNER, game_id, 12, request("m2"))
 
     assert again == first
-    assert subject.replayed_level_change(OWNER, request("m2")) == first
+    assert await subject.replayed_level_change(OWNER, request("m2")) == first
     assert load(session_factory, game_id).revision == latest.revision
     next_game = await subject.start_game(OWNER, request("m4"))
     assert load(session_factory, next_game.game_id).engine.skill_level == 9
@@ -674,7 +677,7 @@ async def test_a_level_change_belongs_to_the_owner_who_made_it(session_factory: 
     game_id = (await subject.start_game(OWNER, request("m1"))).game_id
 
     with pytest.raises(GameNotFoundError):
-        subject.set_level(OTHER_OWNER, game_id, 12, request("m2"))
+        await subject.set_level(OTHER_OWNER, game_id, 12, request("m2"))
 
 
 async def test_the_next_engine_move_is_searched_at_the_new_level(
@@ -684,7 +687,163 @@ async def test_the_next_engine_move_is_searched_at_the_new_level(
     subject = service(session_factory, engine)
     game_id = (await subject.start_game(OWNER, request("m1"), engine=EngineSettings(skill_level=3))).game_id
 
-    subject.set_level(OWNER, game_id, 18, request("m2"))
+    await subject.set_level(OWNER, game_id, 18, request("m2"))
     await subject.play_move(OWNER, game_id, "e2e4", request("m3"))
 
     assert engine.levels == [18]
+
+
+def test_application_layer_never_uses_synchronous_session_scope_directly() -> None:
+    """Architectural guard: application services must offload DB I/O via `run_transaction`."""
+    application_dir = Path(__file__).resolve().parents[2] / "src" / "yura_chess" / "application"
+    forbidden = {"session_scope", "run_transaction_with_deadlock_retry"}
+    violations: list[str] = []
+    for path in sorted(application_dir.glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name in forbidden:
+                        violations.append(f"{path.name}:{node.lineno} imports {alias.name}")
+            elif isinstance(node, ast.Name) and node.id in forbidden:
+                violations.append(f"{path.name}:{node.lineno} references {node.id}")
+    assert violations == []
+
+
+async def test_redelivered_start_continue_resign_claim_draw_and_undo_are_idempotent(
+    session_factory: sessionmaker[Session],
+) -> None:
+    """Every replay-guarded entry point returns its exact stored result without double-mutating."""
+    subject = service(session_factory, FakeEngine(("e7e5", "d7d5")))
+
+    # 1. start_game redelivery opens exactly one game.
+    req_start = request("redeliver-start")
+    first_start = await subject.start_game(OWNER, req_start)
+    second_start = await subject.start_game(OWNER, req_start)
+    assert second_start == replace(first_start, replayed=True)
+    game_id = first_start.game_id
+
+    # 2. continue_game redelivery returns identical state.
+    req_cont = request("redeliver-continue")
+    first_cont = await subject.continue_game(OWNER, game_id, req_cont)
+    second_cont = await subject.continue_game(OWNER, game_id, req_cont)
+    assert second_cont == replace(first_cont, replayed=True)
+
+    # 3. undo_turn redelivery takes back 1 full move, never 2.
+    await subject.play_move(OWNER, game_id, "e2e4", request("redeliver-m1"))
+    await subject.play_move(OWNER, game_id, "d2d4", request("redeliver-m2"))
+    req_undo = request("redeliver-undo")
+    first_undo = await subject.undo_turn(OWNER, game_id, req_undo)
+    second_undo = await subject.undo_turn(OWNER, game_id, req_undo)
+    assert first_undo.status is TurnStatus.OK
+    assert second_undo == replace(first_undo, replayed=True)
+    assert len(load(session_factory, game_id).moves) == 2
+
+    # 4. resign redelivery returns identical GAME_OVER.
+    req_resign = request("redeliver-resign")
+    first_resign = await subject.resign(OWNER, game_id, req_resign)
+    second_resign = await subject.resign(OWNER, game_id, req_resign)
+    assert first_resign.status is TurnStatus.GAME_OVER
+    assert second_resign == replace(first_resign, replayed=True)
+
+    # 5. claim_draw redelivery on a threefold position returns identical GAME_OVER.
+    draw_game = (await subject.start_game(OWNER, request("redeliver-draw-start"))).game_id
+    with session_scope(session_factory) as session:
+        GameRepository(session).append_moves(draw_game, OWNER, 1, KNIGHT_SHUFFLE)
+    req_draw = request("redeliver-claim-draw")
+    first_draw = await subject.claim_draw(OWNER, draw_game, req_draw)
+    second_draw = await subject.claim_draw(OWNER, draw_game, req_draw)
+    assert first_draw.status is TurnStatus.GAME_OVER
+    assert first_draw.outcome is not None and first_draw.outcome.end is GameEnd.THREEFOLD_REPETITION
+    assert second_draw == replace(first_draw, replayed=True)
+
+
+async def test_concurrent_transaction_b_settlements_return_identical_winning_result(
+    session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Significant #3: racing Transaction B workers for one request must agree on the winner's answer."""
+    from threading import Barrier
+
+    subject = service(session_factory, FakeEngine(("e7e5", "d7d5")))
+    started = await subject.start_game(OWNER, request("txb-start"))
+    game_id = started.game_id
+    move_req = request("txb-move")
+
+    # Commit Transaction A once (player move e2e4 + pending engine turn), leaving replay unfinalized.
+    with session_scope(session_factory) as session:
+        repo = GameRepository(session)
+        state = repo.load(game_id, OWNER)
+        repo.record_request(
+            move_req.skill_id,
+            move_req.session_id,
+            move_req.message_id,
+            move_req.fingerprint,
+            OWNER,
+            game_id,
+        )
+        pending_state = repo.begin_engine_turn(game_id, OWNER, state.revision, "e2e4", "pending-token-1")
+
+    barrier = Barrier(2, timeout=3.0)
+    original_record = GameRepository.record_request
+
+    def synchronized_record(self: GameRepository, *args: object, **kwargs: object):  # noqa: ANN202
+        if kwargs.get("for_update"):
+            barrier.wait()
+        return original_record(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(GameRepository, "record_request", synchronized_record)
+
+    first, second = await asyncio.gather(
+        subject._play_engine_move(OWNER, pending_state, "pending-token-1", "e2e4", move_req),
+        subject._play_engine_move(OWNER, pending_state, "pending-token-1", "e2e4", move_req),
+    )
+
+    assert first.status is TurnStatus.OK and second.status is TurnStatus.OK
+    assert first.engine_move == second.engine_move
+    assert first.moves == second.moves
+    assert first.revision == second.revision
+    assert {first.replayed, second.replayed} == {False, True}
+    assert load(session_factory, game_id).moves == first.moves
+
+
+async def test_concurrent_duplicate_transaction_a_resumes_winner_on_fresh_snapshot(
+    session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Significant #3: duplicate Transaction A losing the insert race must resume on a fresh snapshot."""
+    from threading import Barrier
+
+    subject = service(session_factory, FakeEngine(("e7e5", "d7d5")))
+    started = await subject.start_game(OWNER, request("txa-start"))
+    game_id = started.game_id
+    move_req = request("txa-dup-move")
+
+    # Synchronize both workers AFTER their initial SELECT in _find_replay (both now hold
+    # REPEATABLE READ snapshots predating the winner's INSERT into request_replays & games).
+    barrier = Barrier(2, timeout=3.0)
+    original_find_replay = GameRepository._find_replay
+    hits = 0
+
+    def synchronized_find(
+        self: GameRepository, skill_id: str, session_id: str, message_id: str, for_update: bool = False
+    ):  # noqa: ANN202
+        nonlocal hits
+        result = original_find_replay(self, skill_id, session_id, message_id, for_update=for_update)
+        if not for_update and message_id == move_req.message_id and result is None and hits < 2:
+            hits += 1
+            barrier.wait()
+        return result
+
+    monkeypatch.setattr(GameRepository, "_find_replay", synchronized_find)
+
+    first, second = await asyncio.gather(
+        subject.play_move(OWNER, game_id, "e2e4", move_req, expected_revision=1),
+        subject.play_move(OWNER, game_id, "e2e4", move_req, expected_revision=1),
+    )
+
+    assert first.status is TurnStatus.OK and second.status is TurnStatus.OK
+    assert first.moves == second.moves
+    assert len(first.moves) == 2 and first.moves[0] == "e2e4"
+    assert first.revision == second.revision
+    assert load(session_factory, game_id).moves == first.moves

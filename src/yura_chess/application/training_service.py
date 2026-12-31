@@ -47,7 +47,7 @@ from yura_chess.presentation.move_speech import (
 )
 from yura_chess.settings import Settings
 from yura_chess.storage.analysis_repository import AnalysisRepository
-from yura_chess.storage.database import run_transaction_with_deadlock_retry, session_scope
+from yura_chess.storage.database import run_transaction
 from yura_chess.storage.game_repository import GameRepository
 from yura_chess.voice.illegal_move import explain
 from yura_chess.voice.move_resolver import promotion_choice, resolve
@@ -95,9 +95,9 @@ class TrainingService:
     ) -> Speech:
         """Answer one coaching question without touching the game's own state."""
         if request.question is TrainingQuestion.ENABLE:
-            return self._set_mode(owner_key, game, GameMode.TRAINING)
+            return await self._set_mode(owner_key, game, GameMode.TRAINING)
         if request.question is TrainingQuestion.DISABLE:
-            return self._set_mode(owner_key, game, GameMode.GAME)
+            return await self._set_mode(owner_key, game, GameMode.GAME)
         if game.mode is not GameMode.TRAINING:
             # The offer, not the answer: an honest game stays honest.
             return Speech.of(
@@ -107,7 +107,7 @@ class TrainingService:
         if request.question is TrainingQuestion.KEEP_MOVE:
             return Speech.of("Хорошо, ваш ход остается в партии.")
         if request.question is TrainingQuestion.WHERE_WRONG:
-            return self._where_wrong(owner_key, game)
+            return await self._where_wrong(owner_key, game)
         if request.question is TrainingQuestion.HINT:
             return await self._hint(owner_key, game, context)
         if request.question is TrainingQuestion.PREVIEW:
@@ -164,12 +164,14 @@ class TrainingService:
                 return
             AnalysisRepository(session).upsert(checkpoint)
 
-        run_transaction_with_deadlock_retry(self._session_factory, persist)
+        await run_transaction(self._session_factory, persist, retry_deadlock=True)
 
-    def last_mistake(self, owner_key: str, game: GameState) -> AnalysisCheckpoint | None:
+    async def last_mistake(self, owner_key: str, game: GameState) -> AnalysisCheckpoint | None:
         """The most recent still-played move that cost at least a mistake."""
-        with session_scope(self._session_factory) as session:
-            checkpoints = AnalysisRepository(session).list_for_game(game.id, owner_key)
+        checkpoints = await run_transaction(
+            self._session_factory,
+            lambda session: AnalysisRepository(session).list_for_game(game.id, owner_key),
+        )
         played = len(game.moves)
         significant = [
             checkpoint
@@ -179,7 +181,7 @@ class TrainingService:
         ]
         return significant[-1] if significant else None
 
-    def centipawn_losses(self, owner_key: str, game: GameState) -> dict[int, int]:
+    async def centipawn_losses(self, owner_key: str, game: GameState) -> dict[int, int]:
         """What every valued move of this game cost its player, by ply.
 
         Read-only and complete for a training game, so a comment derived from it
@@ -187,17 +189,19 @@ class TrainingService:
         """
         if game.mode is not GameMode.TRAINING:
             return {}
-        with session_scope(self._session_factory) as session:
-            checkpoints = AnalysisRepository(session).list_for_game(game.id, owner_key)
+        checkpoints = await run_transaction(
+            self._session_factory,
+            lambda session: AnalysisRepository(session).list_for_game(game.id, owner_key),
+        )
         played = len(game.moves)
         # A taken-back move keeps its row but is no longer part of the game.
         return {point.ply: point.centipawn_loss for point in checkpoints if point.ply < played}
 
-    def warning(self, owner_key: str, game: GameState) -> Speech | None:
+    async def warning(self, owner_key: str, game: GameState) -> Speech | None:
         """Warn about the player's last move, once the turn is already complete."""
         if game.mode is not GameMode.TRAINING:
             return None
-        checkpoint = self.last_mistake(owner_key, game)
+        checkpoint = await self.last_mistake(owner_key, game)
         if checkpoint is None or checkpoint.ply < len(game.moves) - 2:
             return None
         board = chess.Board(game.initial_fen)
@@ -208,7 +212,7 @@ class TrainingService:
             "Можете сказать «вернуть ход» или играть дальше."
         )
 
-    def _set_mode(self, owner_key: str, game: GameState, mode: GameMode) -> Speech:
+    async def _set_mode(self, owner_key: str, game: GameState, mode: GameMode) -> Speech:
         if game.mode is mode:
             return Speech.of(
                 "Режим тренера уже включен." if mode is GameMode.TRAINING else "Мы и так играем без подсказок."
@@ -217,8 +221,10 @@ class TrainingService:
             return Speech.of("Партия уже закончена. Режим можно выбрать в новой партии.")
         if game.pending_engine_turn is not None:
             return Speech.of("Сначала я должен ответить на ваш ход. Скажите «продолжаем».")
-        with session_scope(self._session_factory) as session:
-            GameRepository(session).set_mode(game.id, owner_key, game.revision, mode)
+        await run_transaction(
+            self._session_factory,
+            lambda session: GameRepository(session).set_mode(game.id, owner_key, game.revision, mode),
+        )
         if mode is GameMode.TRAINING:
             return Speech.of(
                 "Включаю режим тренера. Буду оценивать позицию, подсказывать и предупреждать об ошибках. "
@@ -334,11 +340,11 @@ class TrainingService:
         analysis = await self._analyse(board)
         if analysis is None or analysis.best is None:
             return _busy() if analysis is None else Speech.of("Ходов в этой позиции нет.")
-        stage = self._advance_hint(owner_key, game, context)
+        stage = await self._advance_hint(owner_key, game, context)
         move = chess.Move.from_uci(analysis.best.move)
         return Speech.of(_hint_text(board, move, stage))
 
-    def _advance_hint(self, owner_key: str, game: GameState, context: RequestContext) -> int:
+    async def _advance_hint(self, owner_key: str, game: GameState, context: RequestContext) -> int:
         """Move one stage up, but only for the first delivery of this request.
 
         The target stage depends on the stage already stored, so an absolute
@@ -346,7 +352,8 @@ class TrainingService:
         claim carries no game id: a hint is not a turn, and nothing may later
         resume it as one.
         """
-        with session_scope(self._session_factory) as session:
+
+        def advance(session: Session) -> int:
             repository = GameRepository(session)
             _, created = repository.record_request(
                 context.skill_id,
@@ -363,8 +370,10 @@ class TrainingService:
             repository.set_hint_stage(game.id, owner_key, current.revision, stage)
             return stage
 
-    def _where_wrong(self, owner_key: str, game: GameState) -> Speech:
-        checkpoint = self.last_mistake(owner_key, game)
+        return await run_transaction(self._session_factory, advance)
+
+    async def _where_wrong(self, owner_key: str, game: GameState) -> Speech:
+        checkpoint = await self.last_mistake(owner_key, game)
         if checkpoint is None:
             return Speech.of("Существенных ошибок я у вас не вижу.")
         board = chess.Board(game.initial_fen)

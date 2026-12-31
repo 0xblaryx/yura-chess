@@ -41,9 +41,11 @@ from yura_chess.application.game_service import (
     LevelChangeStatus,
     MoveSearch,
     RequestContext,
+    is_stored_revision_conflict,
+    stored_level_change,
 )
-from yura_chess.application.puzzle_service import OpenPuzzle, PuzzleReply, PuzzleService
-from yura_chess.application.review_service import ReviewPrecomputeCoordinator, ReviewService
+from yura_chess.application.puzzle_service import OpenPuzzle, PuzzleReply, PuzzleService, stored_puzzle_reply
+from yura_chess.application.review_service import ReviewPrecomputeCoordinator, ReviewService, stored_review_branch
 from yura_chess.application.training_service import PositionSearch, TrainingService
 from yura_chess.domain.game import EngineSettings, GameMode, GameState, GameStatus, PlayerColor
 from yura_chess.domain.preferences import (
@@ -85,7 +87,8 @@ from yura_chess.presentation.response_composer import (
     compose_turn,
 )
 from yura_chess.settings import Settings
-from yura_chess.storage.database import run_transaction_with_deadlock_retry, session_scope
+from yura_chess.storage.database import run_transaction
+from yura_chess.storage.game_repository import GameRepository, RevisionConflictError
 from yura_chess.storage.preferences_repository import PreferencesRepository
 from yura_chess.storage.review_repository import ReviewRepository
 from yura_chess.storage.transcript_repository import TranscriptRepository
@@ -265,6 +268,18 @@ class ChessEngine(MoveSearch, PositionSearch, Protocol):
     """Both engine capabilities the conversation needs; `StockfishPool` has them."""
 
 
+@dataclass(frozen=True, slots=True)
+class _InitialContext:
+    preferences: PlayerPreferences
+    request_seen: bool
+    replayed_conflict: bool = False
+    replayed_puzzle: PuzzleReply | None = None
+    replayed_level: LevelChange | None = None
+    replayed_branch: tuple[TurnResult, Speech] | None = None
+    replayed_turn: TurnResult | None = None
+    resume_game: GameState | None = None
+
+
 class ConversationService:
     """Interpret one utterance and produce the complete voice-first response."""
 
@@ -305,9 +320,12 @@ class ConversationService:
         deadline: float | None = None,
     ) -> ConversationReply:
         prior_state = state or ConversationState()
-        preferences = self._preferences(owner_key)
-        replayed_puzzle = self._puzzles.replayed_response(owner_key, request)
-        if replayed_puzzle is not None:
+        initial = await self._load_initial_context(owner_key, request)
+        preferences = initial.preferences
+        if initial.replayed_conflict:
+            raise RevisionConflictError("replayed stale revision conflict")
+        if initial.replayed_puzzle is not None:
+            replayed_puzzle = initial.replayed_puzzle
             replay_state = replace(
                 prior_state,
                 pending_action=None,
@@ -324,42 +342,69 @@ class ConversationService:
                 variant=_puzzle_variant(replayed_puzzle),
             )
             reply = (
-                self._with_puzzle_card(owner_key, replayed_reply, preferences)
+                await self._with_puzzle_card(owner_key, replayed_reply, preferences)
                 if replayed_puzzle.active
                 else replayed_reply
             )
-        else:
-            replayed_level = self._games.replayed_level_change(owner_key, request)
-            routed_retry = route(utterance) if replayed_level is None else None
+        elif initial.replayed_level is not None:
+            # The original request cleared these; a retry must hand back the same state.
+            reply = self._level_change_reply(
+                initial.replayed_level,
+                replace(
+                    prior_state,
+                    last_heard=route(utterance).normalized.text or prior_state.last_heard,
+                    clarification=None,
+                    position_page=0,
+                    help=None,
+                    reviewing=False,
+                    pending_action=None,
+                ),
+            )
+        elif initial.replayed_branch is not None:
+            branch_turn, speech = initial.replayed_branch
+            replay_state = replace(
+                self._state_from_turn(prior_state, branch_turn),
+                last_heard=route(utterance).normalized.text or prior_state.last_heard,
+                clarification=None,
+                position_page=0,
+                help=None,
+                reviewing=False,
+                review_question=None,
+                review_game_id=None,
+                pending_action=None,
+            )
+            reply = ConversationReply(
+                speech,
+                replay_state,
+                turn=branch_turn,
+                preferences=preferences,
+                sound=SoundEvent.START,
+            )
+        elif initial.replayed_turn is not None or initial.resume_game is not None:
+            routed_retry = route(utterance) if initial.replayed_turn is None else None
             replayed = (
-                None
-                if replayed_level is not None
-                else await self._games.resume_request(
+                initial.replayed_turn
+                if initial.replayed_turn is not None
+                else await self._games.resume_state(
                     owner_key,
+                    initial.resume_game,  # type: ignore[arg-type]
                     request,
                     settles_owed_reply=routed_retry is not None and routed_retry.kind is CommandKind.CONTINUE,
                     detail=_RETURN_FROM_PUZZLE if routed_retry is not None and routed_retry.return_to_game else None,
                 )
             )
-            if replayed_level is not None:
-                # The original request cleared these; a retry must hand back the same state.
-                reply = self._level_change_reply(
-                    replayed_level,
-                    replace(
-                        prior_state,
-                        last_heard=route(utterance).normalized.text or prior_state.last_heard,
-                        clarification=None,
-                        position_page=0,
-                        help=None,
-                        reviewing=False,
-                        pending_action=None,
-                    ),
-                )
-            elif replayed is not None:
-                reply = self._replayed_turn_reply(owner_key, utterance, replayed, prior_state, preferences)
-            else:
-                reply = await self._handle(owner_key, utterance, request, prior_state, preferences, deadline=deadline)
-                reply = self._with_stuck_example(owner_key, utterance, prior_state, reply)
+            reply = await self._replayed_turn_reply(owner_key, utterance, replayed, prior_state, preferences)
+        else:
+            reply = await self._handle(
+                owner_key,
+                utterance,
+                request,
+                prior_state,
+                preferences,
+                request_seen=initial.request_seen,
+                deadline=deadline,
+            )
+            reply = await self._with_stuck_example(owner_key, utterance, prior_state, reply)
         record_repeat = route(utterance).kind not in {CommandKind.REPEAT_REPLY, CommandKind.REPEAT_SLOW}
         if record_repeat:
             # Stored before the pauses are added, so a repeat reads words rather
@@ -378,6 +423,54 @@ class ConversationService:
             )
         return replace(reply, speech=speech, preferences=effective, variant=variant)
 
+    async def _load_initial_context(self, owner_key: str, request: RequestContext) -> _InitialContext:
+        """Read player preferences and any existing replay record in one transaction."""
+
+        def load(session: Session) -> _InitialContext:
+            preferences = PreferencesRepository(session).load(owner_key)
+            repository = GameRepository(session)
+            replay = repository.get_request_replay(
+                request.skill_id,
+                request.session_id,
+                request.message_id,
+                request.fingerprint,
+                owner_key,
+            )
+            if replay is None:
+                return _InitialContext(preferences=preferences, request_seen=False)
+            if is_stored_revision_conflict(replay):
+                return _InitialContext(preferences=preferences, request_seen=True, replayed_conflict=True)
+            puzzle_reply = stored_puzzle_reply(replay)
+            if puzzle_reply is not None:
+                return _InitialContext(preferences=preferences, request_seen=True, replayed_puzzle=puzzle_reply)
+            level_change = stored_level_change(replay)
+            if level_change is not None:
+                return _InitialContext(preferences=preferences, request_seen=True, replayed_level=level_change)
+            branch_reply = stored_review_branch(replay)
+            if branch_reply is not None:
+                return _InitialContext(
+                    preferences=preferences,
+                    request_seen=True,
+                    replayed_branch=branch_reply,
+                )
+            if replay.alice_response_payload is None:
+                if replay.response_payload is not None:
+                    return _InitialContext(
+                        preferences=preferences,
+                        request_seen=True,
+                        replayed_turn=TurnResult.from_payload(replay.response_payload),
+                    )
+                if replay.game_id is not None:
+                    state = repository.load(replay.game_id, owner_key)
+                    if not GameService.engine_to_move(state):
+                        result = TurnResult.from_state(state, TurnStatus.OK)
+                        repository.store_response(replay, result.to_payload(), result.game_id)
+                        return _InitialContext(preferences=preferences, request_seen=True, replayed_turn=result)
+                    return _InitialContext(preferences=preferences, request_seen=True, resume_game=state)
+            return _InitialContext(preferences=preferences, request_seen=True)
+
+        return await run_transaction(self._session_factory, load)
+
     def _format_speech(self, speech: Speech, reply: ConversationReply, preferences: PlayerPreferences) -> Speech:
         paused = add_pauses(speech, preferences.pause_style)
         return add_move_sounds(
@@ -389,22 +482,18 @@ class ConversationService:
             self._sounds,
         )
 
-    def _preferences(self, owner_key: str) -> PlayerPreferences:
-        with session_scope(self._session_factory) as session:
-            return PreferencesRepository(session).load(owner_key)
-
-    def _save_preference(self, owner_key: str, change: PreferenceChange) -> PlayerPreferences:
+    async def _save_preference(self, owner_key: str, change: PreferenceChange) -> PlayerPreferences:
         def save(session: Session) -> PlayerPreferences:
             repository = PreferencesRepository(session)
             current = repository.load(owner_key, for_update=True)
             return repository.save(change.apply(current))
 
-        return run_transaction_with_deadlock_retry(self._session_factory, save)
+        return await run_transaction(self._session_factory, save, retry_deadlock=True)
 
-    def cached_response(self, owner_key: str, request: RequestContext) -> str | None:
-        return self._games.cached_alice_response(owner_key, request)
+    async def cached_response(self, owner_key: str, request: RequestContext) -> str | None:
+        return await self._games.cached_alice_response(owner_key, request)
 
-    def store_response(
+    async def store_response(
         self,
         owner_key: str,
         request: RequestContext,
@@ -412,9 +501,9 @@ class ConversationService:
         game_id: str | None,
         review_requested: bool = False,
     ) -> str:
-        return self._games.store_alice_response(owner_key, request, response_payload, game_id, review_requested)
+        return await self._games.store_alice_response(owner_key, request, response_payload, game_id, review_requested)
 
-    def store_response_with_review_prompt(
+    async def store_response_with_review_prompt(
         self,
         owner_key: str,
         request: RequestContext,
@@ -422,7 +511,7 @@ class ConversationService:
         prompted_response_payload: str,
         game_id: str | None,
     ) -> bool:
-        return self._games.store_alice_response_with_review_prompt(
+        return await self._games.store_alice_response_with_review_prompt(
             owner_key,
             request,
             response_payload,
@@ -430,7 +519,7 @@ class ConversationService:
             game_id,
         )
 
-    def store_response_with_prompts(
+    async def store_response_with_prompts(
         self,
         owner_key: str,
         request: RequestContext,
@@ -445,7 +534,7 @@ class ConversationService:
         today_daily_id: str | None = None,
         fallback_payload: str | None = None,
     ) -> str:
-        return self._games.store_alice_response_with_prompts(
+        return await self._games.store_alice_response_with_prompts(
             owner_key,
             request,
             base_payload,
@@ -470,27 +559,28 @@ class ConversationService:
         state: ConversationState,
         preferences: PlayerPreferences,
         *,
+        request_seen: bool = False,
         deadline: float | None = None,
     ) -> ConversationReply:
         state = state or ConversationState()
-        game = self._load(owner_key, state.game_id)
+        game = await self._load(owner_key, state.game_id)
         if state.game_id is not None and game is None:
             # A stale or foreign game id must not carry over state from that game.
             state = ConversationState(last_heard=state.last_heard)
-            game = self._games.find_latest_active_game(owner_key)
+            game = await self._games.find_latest_active_game(owner_key)
             if game is not None:
                 state = self._with_game(state, game)
         elif game is None:
-            game = self._games.find_latest_active_game(owner_key)
+            game = await self._games.find_latest_active_game(owner_key)
             if game is not None:
                 state = self._with_game(state, game)
 
-        if request.is_new_session and not utterance.strip() and not self._games.request_was_seen(owner_key, request):
+        if request.is_new_session and not utterance.strip() and not request_seen:
             # An unfinished puzzle is asked about as a puzzle, never as a game.
-            unsolved = self._puzzles.find_open(owner_key)
+            unsolved = await self._puzzles.find_open(owner_key)
             if unsolved is not None:
-                self._record(owner_key, route(""), None, request, state.pending_action)
-                return self._with_puzzle_card(
+                await self._record(owner_key, route(""), None, request, state.pending_action)
+                return await self._with_puzzle_card(
                     owner_key,
                     ConversationReply(
                         _new_session_welcome(self._puzzles.resume_prompt(unsolved)),
@@ -499,9 +589,9 @@ class ConversationService:
                     preferences,
                 )
             candidate = game if game is not None and game.status is GameStatus.ACTIVE else None
-            candidate = candidate or self._games.find_latest_active_game(owner_key)
+            candidate = candidate or await self._games.find_latest_active_game(owner_key)
             if candidate is not None:
-                self._record(owner_key, route(""), None, request, state.pending_action)
+                await self._record(owner_key, route(""), None, request, state.pending_action)
                 prompt_state = replace(
                     self._with_game(state, candidate),
                     pending_action=PendingAction(CommandKind.CONTINUE, ""),
@@ -509,7 +599,7 @@ class ConversationService:
                 resume_speech = self._resume_prompt(candidate, request.timezone, preferences.notation_style)
                 variant: ReplyVariant | None = None
                 if candidate.last_player_move_at is None and not _engine_to_move(candidate, candidate.board()):
-                    daily_finished, live_streak = self._puzzles.daily_nudge_state(owner_key)
+                    daily_finished, live_streak = await self._puzzles.daily_nudge_state(owner_key)
                     if daily_finished:
                         resume_speech = Speech.of(self._with_puzzle_option(resume_speech.text, "«решить задачу»."))
                     else:
@@ -528,8 +618,8 @@ class ConversationService:
             if game is not None:
                 # A returning launch whose stored game_id already ended: greet without
                 # creating a throwaway game and keep the finished game available for review.
-                self._record(owner_key, route(""), game.board(), request, state.pending_action)
-                daily_finished, live_streak = self._puzzles.daily_nudge_state(owner_key)
+                await self._record(owner_key, route(""), game.board(), request, state.pending_action)
+                daily_finished, live_streak = await self._puzzles.daily_nudge_state(owner_key)
                 if daily_finished:
                     body = (
                         "Скажите «новая игра», «разбери партию» или «решить задачу»."
@@ -564,7 +654,7 @@ class ConversationService:
             last_heard=state.last_heard,
             confidence_threshold=self._settings.voice_move_confidence_threshold,
         )
-        open_puzzle, expired = self._puzzles.find_for_turn(owner_key)
+        open_puzzle, expired = await self._puzzles.find_for_turn(owner_key)
         mode = _help_mode(game, open_puzzle is not None)
         help_navigation = (
             help_speech.navigate(utterance, state.help, mode) or help_speech.bare_topic(utterance, mode)
@@ -592,7 +682,7 @@ class ConversationService:
             if in_puzzle_solution or explicit_puzzle_yes
             else routed.kind
         )
-        self._record(owner_key, routed, board, request, state.pending_action, interpreted_kind)
+        await self._record(owner_key, routed, board, request, state.pending_action, interpreted_kind)
 
         if routed.kind is CommandKind.FEEDBACK:
             return ConversationReply(REVIEW_INSTRUCTIONS, state, review_requested=True)
@@ -730,17 +820,23 @@ class ConversationService:
             and pending_action.kind is CommandKind.CONTINUE
             and routed.kind is CommandKind.MOVE
         ):
-            candidate = game or self._games.find_latest_active_game(owner_key)
+            candidate = game or await self._games.find_latest_active_game(owner_key)
             if candidate is not None and routed.move is not None:
-                result = await self._games.play_move(owner_key, candidate.id, routed.move, request)
-                reply = self._turn_reply(
+                result = await self._games.play_move(
+                    owner_key,
+                    candidate.id,
+                    routed.move,
+                    request,
+                    expected_revision=candidate.revision,
+                )
+                reply = await self._turn_reply(
                     owner_key,
                     result,
                     replace(next_state, pending_action=None),
                     preferences,
                     echo_player_move=True,
                 )
-                return self._with_training_warning(owner_key, reply)
+                return await self._with_training_warning(owner_key, reply)
 
         if (
             pending_action is not None
@@ -810,10 +906,10 @@ class ConversationService:
                 if puzzle_action.question is PuzzleQuestion.DAILY:
                     if not pending_confirmation:
                         return ConversationReply(Speech.of("Хорошо. Новая задача будет завтра."), cleared)
-                    retry = self._puzzles.answer(
+                    retry = await self._puzzles.answer(
                         owner_key, PuzzleRequest(PuzzleQuestion.DAILY, retry=puzzle_action), request, open_puzzle
                     )
-                    return self._with_puzzle_card(
+                    return await self._with_puzzle_card(
                         owner_key, ConversationReply(retry.speech, cleared, sound=retry.sound), preferences
                     )
                 is_daily_action = ":" in puzzle_action.puzzle_id
@@ -832,8 +928,10 @@ class ConversationService:
                     return ConversationReply(Speech.of(msg), cleared)
                 if not pending_confirmation:
                     return ConversationReply(Speech.of("Хорошо. Ваш ход."), cleared)
-                answered = self._puzzles.answer(owner_key, PuzzleRequest(puzzle_action.question), request, open_puzzle)
-                return self._with_puzzle_card(owner_key, ConversationReply(answered.speech, cleared), preferences)
+                answered = await self._puzzles.answer(
+                    owner_key, PuzzleRequest(puzzle_action.question), request, open_puzzle
+                )
+                return await self._with_puzzle_card(owner_key, ConversationReply(answered.speech, cleared), preferences)
             if routed.kind is not CommandKind.UNKNOWN or in_puzzle_solution:
                 next_state = replace(next_state, pending_action=None)
                 pending_action = None
@@ -868,9 +966,9 @@ class ConversationService:
             if not confirmation:
                 cancelled_state = self._with_game(next_state, game) if game else next_state
                 if confirmed.kind is CommandKind.PUZZLE:
-                    unsolved = self._puzzles.find_open(owner_key)
+                    unsolved = await self._puzzles.find_open(owner_key)
                     if unsolved is not None:
-                        self._puzzles.abandon(owner_key, unsolved)
+                        await self._puzzles.abandon(owner_key, unsolved)
                     return ConversationReply(
                         Speech.of("Хорошо, задачу закрываю. Скажите «продолжить» или «новая игра»."),
                         cancelled_state,
@@ -884,7 +982,7 @@ class ConversationService:
                         and board is not None
                         and not _engine_to_move(game, board)
                     ):
-                        daily_finished, live_streak = self._puzzles.daily_nudge_state(owner_key)
+                        daily_finished, live_streak = await self._puzzles.daily_nudge_state(owner_key)
                         if daily_finished:
                             base_decline = "Хорошо. Скажите «новая игра» или «решить задачу»."
                         else:
@@ -904,34 +1002,34 @@ class ConversationService:
             if confirmed.kind is CommandKind.TRAINING and confirmed.training is not None and game is not None:
                 return await self._enable_trainer_and_answer(owner_key, game, confirmed.training, request, next_state)
             if confirmed.kind is CommandKind.PUZZLE:
-                unsolved = self._puzzles.find_open(owner_key)
+                unsolved = await self._puzzles.find_open(owner_key)
                 if unsolved is not None:
-                    return self._with_puzzle_card(
+                    return await self._with_puzzle_card(
                         owner_key,
                         ConversationReply(self._puzzles.present(unsolved).speech, next_state),
                         preferences,
                     )
                 return ConversationReply(Speech.of("Задача уже закрыта. Скажите «решить задачу»."), next_state)
             if confirmed.kind is CommandKind.REMATCH and confirmed.rematch is not None:
-                base = game or self._games.find_latest_game(owner_key)
+                base = game or await self._games.find_latest_game(owner_key)
                 if base is not None:
                     return await self._rematch(owner_key, base, request, confirmed.rematch, next_state, preferences)
             if confirmed.kind is CommandKind.REVIEW:
-                base = self._reviewable(owner_key, game)
+                base = await self._reviewable(owner_key, game)
                 if base is not None:
-                    branch_id, speech = await self._review.start_branch(
+                    branch_turn, speech = await self._review.start_branch_turn(
                         owner_key,
                         base,
+                        request=request,
                         deadline=deadline,
                         allow_background=request.traffic_source != "test",
                     )
-                    branch = self._load(owner_key, branch_id) if branch_id is not None else None
                     return ConversationReply(
                         speech,
-                        self._with_game(next_state, branch) if branch is not None else next_state,
-                        turn=TurnResult.from_state(branch, TurnStatus.OK) if branch is not None else None,
-                        preferences=preferences if branch is not None else None,
-                        sound=SoundEvent.START if branch is not None else None,
+                        self._state_from_turn(next_state, branch_turn) if branch_turn is not None else next_state,
+                        turn=branch_turn,
+                        preferences=preferences if branch_turn is not None else None,
+                        sound=SoundEvent.START if branch_turn is not None else None,
                     )
             if confirmed.kind is CommandKind.EXIT_CONFIRM:
                 saved = " Партия сохранена." if game is not None and game.status is GameStatus.ACTIVE else ""
@@ -940,7 +1038,7 @@ class ConversationService:
                 return await self._start(owner_key, confirmed.utterance, request, next_state, preferences)
             if confirmed.kind is CommandKind.RESIGN and game is not None:
                 if open_puzzle is not None:
-                    return self._with_puzzle_card(
+                    return await self._with_puzzle_card(
                         owner_key,
                         ConversationReply(
                             Speech.of(
@@ -951,12 +1049,12 @@ class ConversationService:
                         preferences,
                     )
                 result = await self._games.resign(owner_key, game.id, request)
-                return self._turn_reply(owner_key, result, next_state, preferences)
+                return await self._turn_reply(owner_key, result, next_state, preferences)
             if confirmed.kind is CommandKind.CONTINUE:
-                candidate = game or self._games.find_latest_active_game(owner_key)
+                candidate = game or await self._games.find_latest_active_game(owner_key)
                 if candidate is not None:
                     result = await self._games.continue_game(owner_key, candidate.id, request)
-                    return self._turn_reply(owner_key, result, next_state, preferences)
+                    return await self._turn_reply(owner_key, result, next_state, preferences)
 
         if routed.kind is CommandKind.CANCEL_CLARIFY:
             if state.clarification is not None:
@@ -989,7 +1087,7 @@ class ConversationService:
         # An open review owns «дальше» and «назад» while it is being dictated,
         # and routes «дальше» to CONTINUE while an incomplete analysis is pending.
         if state.reviewing and routed.kind is not CommandKind.REVIEW:
-            reviewed = self._reviewable(owner_key, game)
+            reviewed = await self._reviewable(owner_key, game)
             if reviewed is not None and review_step is not None:
                 if (
                     review_step == 1
@@ -1007,7 +1105,7 @@ class ConversationService:
                         deadline=deadline,
                     )
                 return ConversationReply(
-                    self._review.dictate(owner_key, reviewed, review_step),
+                    await self._review.dictate(owner_key, reviewed, review_step),
                     replace(self._with_game(next_state, reviewed), reviewing=True),
                 )
         if open_puzzle is not None and routed.puzzle is not None and routed.puzzle.ambiguous_in_puzzle:
@@ -1018,7 +1116,7 @@ class ConversationService:
                 prompt_text = "Сейчас у нас тренировка. Скажите «подскажи» или «задача дня»."
             else:
                 prompt_text = "Скажите «подскажи» или «следующая задача»."
-            return self._with_puzzle_card(
+            return await self._with_puzzle_card(
                 owner_key,
                 ConversationReply(Speech.of(prompt_text), next_state),
                 preferences,
@@ -1029,7 +1127,7 @@ class ConversationService:
             and routed.puzzle.question is PuzzleQuestion.DAILY
             and not (open_puzzle and open_puzzle.is_replay)
         ):
-            retry_prompt = self._puzzles.daily_retry(owner_key)
+            retry_prompt = await self._puzzles.daily_retry(owner_key)
             if retry_prompt is not None:
                 action, prompt = retry_prompt
                 pending_retry = PendingAction(CommandKind.PUZZLE, utterance[:255], puzzle_action=action)
@@ -1042,10 +1140,12 @@ class ConversationService:
         # position, so they must not reach the game's move resolution at all.
         left_puzzle = False
         if open_puzzle is not None:
-            solving = self._puzzle_reply(owner_key, open_puzzle, utterance, request, state, next_state, preferences)
+            solving = await self._puzzle_reply(
+                owner_key, open_puzzle, utterance, request, state, next_state, preferences
+            )
             if solving is not None:
-                return self._with_puzzle_card(owner_key, solving, preferences)
-            left_puzzle = self._puzzles.find_open(owner_key) is None
+                return await self._with_puzzle_card(owner_key, solving, preferences)
+            left_puzzle = await self._puzzles.find_open(owner_key) is None
         if routed.kind is CommandKind.REVIEW and routed.review is not None:
             return await self._review_reply(
                 owner_key,
@@ -1064,7 +1164,7 @@ class ConversationService:
 
         # Settings and rematch answer the same way with or without a game open.
         if routed.kind is CommandKind.PREFERENCE and routed.preference is not None:
-            updated = self._save_preference(owner_key, routed.preference)
+            updated = await self._save_preference(owner_key, routed.preference)
             reply = ConversationReply(
                 Speech.of(_preference_confirmation(routed.preference)),
                 self._with_game(next_state, game) if game is not None else next_state,
@@ -1072,7 +1172,7 @@ class ConversationService:
             )
             if routed.preference.show_board is True:
                 if open_puzzle is not None and not left_puzzle:
-                    return self._with_puzzle_card(owner_key, reply, updated)
+                    return await self._with_puzzle_card(owner_key, reply, updated)
                 if game is not None and board is not None:
                     return replace(reply, card=self._game_card(game, board, updated))
             return reply
@@ -1099,9 +1199,9 @@ class ConversationService:
             # The session may have lost the game the player is in; a game found
             # server-side is still theirs and may not be ended without an answer.
             if game is None:
-                game = self._games.find_latest_active_game(owner_key)
+                game = await self._games.find_latest_active_game(owner_key)
             if game is None or game.status is not GameStatus.ACTIVE:
-                base = game or self._games.find_latest_game(owner_key)
+                base = game or await self._games.find_latest_game(owner_key)
                 if base is None:
                     return await self._start(owner_key, utterance, request, next_state, preferences)
                 return await self._rematch(owner_key, base, request, routed.rematch, next_state, preferences)
@@ -1124,7 +1224,7 @@ class ConversationService:
                 ),
             )
         if routed.kind is CommandKind.REMATCH and routed.rematch is not None:
-            base = game or self._games.find_latest_game(owner_key)
+            base = game or await self._games.find_latest_game(owner_key)
             if base is None:
                 return ConversationReply(
                     Speech.of("Партии еще не было, реванш играть не с чем. Скажите «новая игра»."),
@@ -1142,8 +1242,8 @@ class ConversationService:
 
         # Puzzles need no game, and never change the one that happens to be open.
         if routed.kind is CommandKind.PUZZLE and routed.puzzle is not None:
-            chosen = self._puzzles.answer(owner_key, routed.puzzle, request, None)
-            return self._with_puzzle_card(
+            chosen = await self._puzzles.answer(owner_key, routed.puzzle, request, None)
+            return await self._with_puzzle_card(
                 owner_key,
                 ConversationReply(
                     chosen.speech,
@@ -1178,7 +1278,7 @@ class ConversationService:
                 )
             if game is None:
                 return await self._start(owner_key, utterance, request, next_state, preferences)
-            change = self._games.set_level(owner_key, game.id, routed.level.level, request)
+            change = await self._games.set_level(owner_key, game.id, routed.level.level, request)
             return self._level_change_reply(change, next_state)
 
         if routed.kind is CommandKind.TRAINING and routed.training is not None:
@@ -1200,7 +1300,7 @@ class ConversationService:
                     ),
                 )
             speech = await self._training.answer(owner_key, game, routed.training, request)
-            return ConversationReply(speech, self._with_game(next_state, self._reload(owner_key, game)))
+            return ConversationReply(speech, self._with_game(next_state, await self._reload(owner_key, game)))
 
         if routed.kind is CommandKind.BACKCHANNEL:
             return ConversationReply(
@@ -1219,9 +1319,10 @@ class ConversationService:
             )
 
         if routed.kind is CommandKind.RESULTS:
-            solved, days = self._puzzles.personal_stats(owner_key)
+            solved, days = await self._puzzles.personal_stats(owner_key)
+            record = await self._games.player_record(owner_key)
             return ConversationReply(
-                personal_summary(self._games.player_record(owner_key), solved, days),
+                personal_summary(record, solved, days),
                 self._with_game(next_state, game) if game is not None else next_state,
             )
 
@@ -1268,7 +1369,7 @@ class ConversationService:
             )
 
         if routed.kind is CommandKind.LEVEL_QUERY and (game is None or game.status is not GameStatus.ACTIVE):
-            level = self._games.preferred_skill_level(owner_key)
+            level = await self._games.preferred_skill_level(owner_key)
             hint = _hint(preferences, "Чтобы выбрать другой, скажите: «новая игра, уровень пять».")
             return ConversationReply(
                 Speech.of(f"Уровень сложности по умолчанию — {level} из 20.{hint}"),
@@ -1298,7 +1399,7 @@ class ConversationService:
         assert board is not None
         if not utterance.strip():
             result = await self._games.continue_game(owner_key, game.id, request)
-            return self._turn_reply(owner_key, result, next_state, preferences)
+            return await self._turn_reply(owner_key, result, next_state, preferences)
         if routed.kind in {CommandKind.START, CommandKind.NEW_GAME}:
             if game.status is not GameStatus.ACTIVE:
                 return await self._start(owner_key, utterance, request, next_state, preferences)
@@ -1347,7 +1448,7 @@ class ConversationService:
             )
         if game.status is GameStatus.ACTIVE and _engine_to_move(game, board) and routed.normalized.has_move_tokens:
             result = await self._games.continue_game(owner_key, game.id, request)
-            reply = self._turn_reply(owner_key, result, next_state, preferences)
+            reply = await self._turn_reply(owner_key, result, next_state, preferences)
             return replace(
                 reply,
                 speech=Speech.of(reply.speech.text + " Теперь повторите новый ход."),
@@ -1374,7 +1475,7 @@ class ConversationService:
             )
         if routed.kind is CommandKind.CLAIM_DRAW:
             result = await self._games.claim_draw(owner_key, game.id, request)
-            return self._turn_reply(owner_key, result, next_state, preferences)
+            return await self._turn_reply(owner_key, result, next_state, preferences)
         if routed.kind is CommandKind.UNDO:
             return await self._undo(owner_key, game, request, next_state, routed.undo_count)
         if routed.kind is CommandKind.CONTINUE:
@@ -1389,11 +1490,17 @@ class ConversationService:
                     left_puzzle=left_puzzle,
                 )
             result = await self._games.continue_game(owner_key, game.id, request)
-            return self._turn_reply(owner_key, result, next_state, preferences)
+            return await self._turn_reply(owner_key, result, next_state, preferences)
         if routed.kind is CommandKind.MOVE and routed.move is not None:
-            result = await self._games.play_move(owner_key, game.id, routed.move, request)
-            reply = self._turn_reply(owner_key, result, next_state, preferences, echo_player_move=True)
-            return self._with_training_warning(owner_key, reply)
+            result = await self._games.play_move(
+                owner_key,
+                game.id,
+                routed.move,
+                request,
+                expected_revision=game.revision,
+            )
+            reply = await self._turn_reply(owner_key, result, next_state, preferences, echo_player_move=True)
+            return await self._with_training_warning(owner_key, reply)
 
         fallback_hint = _fallback_hint(game, board)
         if confirmation_answer(utterance) is not None:
@@ -1426,23 +1533,23 @@ class ConversationService:
         left_puzzle: bool = False,
     ) -> ConversationReply:
         candidate = game if game is not None and game.status is GameStatus.ACTIVE else None
-        candidate = candidate or self._games.find_latest_active_game(owner_key)
+        candidate = candidate or await self._games.find_latest_active_game(owner_key)
         from_puzzle = open_puzzle is not None or left_puzzle
         if candidate is None:
-            exited = self._puzzles.exit_without_game(owner_key, request, open_puzzle)
+            exited = await self._puzzles.exit_without_game(owner_key, request, open_puzzle)
             return ConversationReply(exited.speech, state)
         if open_puzzle is not None:
-            self._puzzles.abandon(owner_key, open_puzzle)
+            await self._puzzles.abandon(owner_key, open_puzzle)
         result = await self._games.continue_game(
             owner_key,
             candidate.id,
             request,
             detail=_RETURN_FROM_PUZZLE if from_puzzle else None,
         )
-        reply = self._turn_reply(owner_key, result, state, preferences)
-        return self._with_return_recap(owner_key, reply, result, preferences)
+        reply = await self._turn_reply(owner_key, result, state, preferences)
+        return await self._with_return_recap(owner_key, reply, result, preferences)
 
-    def _with_return_recap(
+    async def _with_return_recap(
         self,
         owner_key: str,
         reply: ConversationReply,
@@ -1454,7 +1561,7 @@ class ConversationService:
         if result.engine_move is None:
             recent = ""
             if result.moves:
-                stored = self._load(owner_key, result.game_id)
+                stored = await self._load(owner_key, result.game_id)
                 board = chess.Board(stored.initial_fen if stored is not None else chess.STARTING_FEN)
                 for uci in result.moves:
                     board.push_uci(uci)
@@ -1462,7 +1569,7 @@ class ConversationService:
             return replace(reply, speech=Speech.of(f"Возвращаемся к партии. {recent}{reply.speech.text}"))
         return replace(reply, speech=Speech.of(f"Возвращаемся к партии. {reply.speech.text}"))
 
-    def _with_puzzle_card(
+    async def _with_puzzle_card(
         self,
         owner_key: str,
         reply: ConversationReply,
@@ -1471,7 +1578,7 @@ class ConversationService:
         """Draw the position the attempt now stands on; a closed attempt draws nothing."""
         if not preferences.show_board:
             return reply
-        current = self._puzzles.find_open(owner_key)
+        current = await self._puzzles.find_open(owner_key)
         if current is None:
             return reply
         board = current.board()
@@ -1486,7 +1593,7 @@ class ConversationService:
             ),
         )
 
-    def _puzzle_reply(
+    async def _puzzle_reply(
         self,
         owner_key: str,
         open_puzzle: OpenPuzzle,
@@ -1509,7 +1616,7 @@ class ConversationService:
             return None
         if routed.kind in _LEAVES_PUZZLE:
             # Asking for a game ends the puzzle rather than keeping both open.
-            self._puzzles.abandon(owner_key, open_puzzle)
+            await self._puzzles.abandon(owner_key, open_puzzle)
             return None
         if ":" not in open_puzzle.attempt.puzzle_id and _DAILY_ANSWER_REQUEST.fullmatch(routed.normalized.text):
             return ConversationReply(
@@ -1531,7 +1638,7 @@ class ConversationService:
                 confirmation = PendingPuzzleAction(question, attempt.puzzle_id, attempt.revision)
                 prompt = PendingAction(CommandKind.PUZZLE, utterance[:255], puzzle_action=confirmation)
                 return ConversationReply(
-                    self._puzzles.help_warning(open_puzzle, question), replace(state, pending_action=prompt)
+                    await self._puzzles.help_warning(open_puzzle, question), replace(state, pending_action=prompt)
                 )
             if confirm_solution:
                 attempt = open_puzzle.attempt
@@ -1541,10 +1648,10 @@ class ConversationService:
                     Speech.of("Показать решение задачи? Скажите «да» или «нет»."),
                     replace(state, pending_action=prompt),
                 )
-            answered = self._puzzles.answer(owner_key, puzzle_request, request, open_puzzle)
+            answered = await self._puzzles.answer(owner_key, puzzle_request, request, open_puzzle)
             return ConversationReply(answered.speech, state, sound=answered.sound)
         if routed.kind is CommandKind.MOVE and routed.move is not None:
-            played = self._puzzles.play(owner_key, open_puzzle, routed.move, request)
+            played = await self._puzzles.play(owner_key, open_puzzle, routed.move, request)
             return ConversationReply(
                 played.speech,
                 state,
@@ -1620,7 +1727,7 @@ class ConversationService:
                 ),
                 self._with_game(state, game),
             )
-        reviewed = self._reviewable(owner_key, game)
+        reviewed = await self._reviewable(owner_key, game)
         if reviewed is None:
             playing = game is not None and game.status is GameStatus.ACTIVE
             unfinished = "Сейчас партия еще идет. Доиграйте ее, потом скажите «разбери партию»." if playing else ""
@@ -1663,17 +1770,21 @@ class ConversationService:
             card=compose_pgn_card(answer.speech.text) if request.question is ReviewQuestion.PGN else None,
         )
 
-    def _reviewable(self, owner_key: str, game: GameState | None) -> GameState | None:
+    async def _reviewable(self, owner_key: str, game: GameState | None) -> GameState | None:
         """The finished game a review question is about, if there is one."""
         if game is not None and game.status is not GameStatus.ACTIVE:
             return game
-        with session_scope(self._session_factory) as session:
+
+        def load(session: Session) -> GameState | None:
             opened = ReviewRepository(session).find_latest(owner_key)
-        if opened is not None:
-            reviewed = self._games.load_game(owner_key, opened.game_id)
-            if reviewed.status is not GameStatus.ACTIVE:
-                return reviewed
-        return self._games.find_latest_finished_game(owner_key)
+            games = GameRepository(session)
+            if opened is not None:
+                reviewed = games.load(opened.game_id, owner_key)
+                if reviewed.status is not GameStatus.ACTIVE:
+                    return reviewed
+            return games.find_latest_finished(owner_key)
+
+        return await run_transaction(self._session_factory, load)
 
     async def _start(
         self,
@@ -1683,10 +1794,10 @@ class ConversationService:
         state: ConversationState,
         preferences: PlayerPreferences,
     ) -> ConversationReply:
-        unsolved = self._puzzles.find_open(owner_key)
+        unsolved = await self._puzzles.find_open(owner_key)
         if unsolved is not None:
-            self._puzzles.abandon(owner_key, unsolved)
-        returning = request.is_new_session and not utterance.strip() and self._has_prior_activity(owner_key)
+            await self._puzzles.abandon(owner_key, unsolved)
+        returning = request.is_new_session and not utterance.strip() and await self._has_prior_activity(owner_key)
         # The normaliser's text, not the raw one: «чёрными» only spells «черн» once
         # the ё is folded, and a missed colour silently starts the wrong game.
         spoken = normalize(utterance).text
@@ -1701,11 +1812,11 @@ class ConversationService:
             mode=preferences.default_mode,
         )
         side = "черными" if player_color is PlayerColor.BLACK else "белыми"
-        reply = self._turn_reply(owner_key, result, state, preferences)
+        reply = await self._turn_reply(owner_key, result, state, preferences)
         if request.is_new_session and not utterance.strip():
             if returning:
                 body = f"Начинаем новую партию. Вы играете {side}. {reply.speech.text}"
-                daily_finished, live_streak = self._puzzles.daily_nudge_state(owner_key)
+                daily_finished, live_streak = await self._puzzles.daily_nudge_state(owner_key)
                 if daily_finished:
                     return replace(
                         reply,
@@ -1732,26 +1843,26 @@ class ConversationService:
                 ),
                 sound=_opening_sound(reply),
             )
-        level = self._turn_level(owner_key, result)
+        level = await self._turn_level(owner_key, result)
         return replace(
             reply,
             speech=Speech.of(f"Новая партия. Вы играете {side}, уровень {level}. {reply.speech.text}"),
             sound=_opening_sound(reply),
         )
 
-    def _with_stuck_example(
+    async def _with_stuck_example(
         self, owner_key: str, utterance: str, prior: ConversationState, reply: ConversationReply
     ) -> ConversationReply:
         reset = replace(reply, state=replace(reply.state, stuck_turns=0))
         if not reply.stuck or prior.help is not None or prior.reviewing or reply.state.help is not None:
             return reset
-        if self._puzzles.find_open(owner_key) is not None:
+        if await self._puzzles.find_open(owner_key) is not None:
             return reset
         streak = min(prior.stuck_turns + 1, STUCK_TURNS_BEFORE_EXAMPLE)
         stuck_reply = replace(reply, state=replace(reply.state, stuck_turns=streak))
         if streak < STUCK_TURNS_BEFORE_EXAMPLE:
             return stuck_reply
-        game = self._load(owner_key, reply.state.game_id)
+        game = await self._load(owner_key, reply.state.game_id)
         if game is None or game.status is not GameStatus.ACTIVE or reply.state.pending_action is not None:
             return stuck_reply
         board = game.board()
@@ -1774,9 +1885,9 @@ class ConversationService:
         state: ConversationState,
         preferences: PlayerPreferences,
     ) -> ConversationReply:
-        unsolved = self._puzzles.find_open(owner_key)
+        unsolved = await self._puzzles.find_open(owner_key)
         if unsolved is not None:
-            self._puzzles.abandon(owner_key, unsolved)
+            await self._puzzles.abandon(owner_key, unsolved)
         player_color = _rematch_color(base.player_color, rematch.color)
         result = await self._games.start_game(
             owner_key,
@@ -1785,8 +1896,8 @@ class ConversationService:
             level_increase=REMATCH_LEVEL_STEP if rematch.harder else 0,
         )
         side = "черными" if player_color is PlayerColor.BLACK else "белыми"
-        reply = self._turn_reply(owner_key, result, state, preferences)
-        level = self._turn_level(owner_key, result)
+        reply = await self._turn_reply(owner_key, result, state, preferences)
+        level = await self._turn_level(owner_key, result)
         return replace(
             reply,
             speech=Speech.of(f"Реванш. Вы играете {side}, уровень {level}. {reply.speech.text}"),
@@ -1828,14 +1939,14 @@ class ConversationService:
             move_time_ms=game.engine.move_time_ms,
         )
         side = "черными" if requested is PlayerColor.BLACK else "белыми"
-        reply = self._turn_reply(owner_key, result, state, preferences)
+        reply = await self._turn_reply(owner_key, result, state, preferences)
         return replace(
             reply,
             speech=Speech.of(f"Хорошо, вы играете {side}. {reply.speech.text}"),
             sound=_opening_sound(reply),
         )
 
-    def _turn_reply(
+    async def _turn_reply(
         self,
         owner_key: str,
         result: TurnResult,
@@ -1843,7 +1954,7 @@ class ConversationService:
         preferences: PlayerPreferences,
         echo_player_move: bool = False,
     ) -> ConversationReply:
-        loaded = self._load(owner_key, result.game_id)
+        loaded = await self._load(owner_key, result.game_id)
         # The game as this turn left it. The stored one may have moved on since —
         # a delivery retried late describes its own turn, not the current position.
         turn_state = replace(loaded, moves=result.moves) if loaded is not None else None
@@ -1854,7 +1965,7 @@ class ConversationService:
             if board_before_engine.move_stack and board_before_engine.peek().uci() == result.engine_move:
                 board_before_engine.pop()
         board_after_player = _board_after_player(result, settled)
-        commentary = self._commentary(owner_key, result, turn_state, preferences)
+        commentary = await self._commentary(owner_key, result, turn_state, preferences)
         echoed = _player_move_echo(result, board_after_player, preferences.notation_style) if echo_player_move else None
         # The composer drops a remark the engine's move already made; a check the
         # echo announces is the player's own and needs the same guard.
@@ -1892,8 +2003,10 @@ class ConversationService:
             variant=variant,
         )
 
-    def _has_prior_activity(self, owner_key: str) -> bool:
-        return self._games.find_latest_game(owner_key) is not None or self._puzzles.has_any_attempt(owner_key)
+    async def _has_prior_activity(self, owner_key: str) -> bool:
+        return (await self._games.find_latest_game(owner_key)) is not None or await self._puzzles.has_any_attempt(
+            owner_key
+        )
 
     @staticmethod
     def _daily_command_clause(live_streak: int) -> str:
@@ -1913,7 +2026,7 @@ class ConversationService:
             return f"{text[:-8]}Ходите или скажите {clause}"
         return f"{text} Или скажите {clause}"
 
-    def _commentary(
+    async def _commentary(
         self,
         owner_key: str,
         result: TurnResult,
@@ -1928,12 +2041,13 @@ class ConversationService:
             return None
         if result.player_move is None and result.engine_move is None:
             return None
+        losses = await self._training.centipawn_losses(owner_key, state)
         comment = comment_on(
             state.initial_fen,
             state.moves,
             state.player_color,
             preferences.detail_level,
-            self._training.centipawn_losses(owner_key, state),
+            losses,
         )
         return comment.text if comment is not None else None
 
@@ -1947,13 +2061,13 @@ class ConversationService:
     ) -> ConversationReply:
         """Turn the trainer on and answer the question that asked for it, in one reply."""
         enabling = await self._training.answer(owner_key, game, TrainingRequest(TrainingQuestion.ENABLE), request)
-        enabled = self._reload(owner_key, game)
+        enabled = await self._reload(owner_key, game)
         if enabled.mode is not GameMode.TRAINING:
             return ConversationReply(enabling, self._with_game(state, enabled))
         answer = await self._training.answer(owner_key, enabled, asked, request)
         return ConversationReply(
             Speech.of(f"Включаю режим тренера. {answer.text}"),
-            self._with_game(state, self._reload(owner_key, enabled)),
+            self._with_game(state, await self._reload(owner_key, enabled)),
         )
 
     @staticmethod
@@ -1973,7 +2087,7 @@ class ConversationService:
             replace(state, game_id=change.game_id, revision=change.revision),
         )
 
-    def _replayed_turn_reply(
+    async def _replayed_turn_reply(
         self,
         owner_key: str,
         utterance: str,
@@ -1991,14 +2105,14 @@ class ConversationService:
             review_question=None,
             review_game_id=None,
         )
-        reply = self._turn_reply(owner_key, result, replay_state, preferences, echo_player_move=True)
+        reply = await self._turn_reply(owner_key, result, replay_state, preferences, echo_player_move=True)
         if _named_player_move(result) is not None:
             return reply
         if result.detail == _RETURN_FROM_PUZZLE:
-            return self._with_return_recap(owner_key, reply, result, preferences)
+            return await self._with_return_recap(owner_key, reply, result, preferences)
         if state.game_id != result.game_id:
             side = "черными" if result.player_color is PlayerColor.BLACK else "белыми"
-            level = self._turn_level(owner_key, result)
+            level = await self._turn_level(owner_key, result)
             return replace(
                 reply,
                 speech=Speech.of(f"Новая партия. Вы играете {side}, уровень {level}. {reply.speech.text}"),
@@ -2006,11 +2120,11 @@ class ConversationService:
             )
         return reply
 
-    def _turn_level(self, owner_key: str, result: TurnResult) -> int:
+    async def _turn_level(self, owner_key: str, result: TurnResult) -> int:
         if result.engine_skill_level is not None:
             return result.engine_skill_level
-        game = self._load(owner_key, result.game_id)
-        return game.engine.skill_level if game is not None else self._games.preferred_skill_level(owner_key)
+        game = await self._load(owner_key, result.game_id)
+        return game.engine.skill_level if game is not None else await self._games.preferred_skill_level(owner_key)
 
     @staticmethod
     def _resume_prompt(game: GameState, timezone_name: str | None, notation: NotationStyle) -> Speech:
@@ -2034,16 +2148,16 @@ class ConversationService:
         tail = "Скажите «продолжаем»." if _engine_to_move(game, board) else "Чтобы продолжить, назовите ход."
         return Speech.of(f"{opening} {history} {tail}")
 
-    def _reload(self, owner_key: str, game: GameState) -> GameState:
+    async def _reload(self, owner_key: str, game: GameState) -> GameState:
         """Re-read a game a coaching answer may have re-moded or hinted."""
-        return self._load(owner_key, game.id) or game
+        return await self._load(owner_key, game.id) or game
 
-    def _with_training_warning(self, owner_key: str, reply: ConversationReply) -> ConversationReply:
+    async def _with_training_warning(self, owner_key: str, reply: ConversationReply) -> ConversationReply:
         """Warn about a costly training move; the move itself always stands."""
-        game = self._load(owner_key, reply.state.game_id)
+        game = await self._load(owner_key, reply.state.game_id)
         if game is None or game.status is not GameStatus.ACTIVE:
             return reply
-        warning = self._training.warning(owner_key, game)
+        warning = await self._training.warning(owner_key, game)
         if warning is None:
             return reply
         variant = (
@@ -2053,11 +2167,11 @@ class ConversationService:
         )
         return replace(reply, speech=Speech.of(f"{reply.speech.text} {warning.text}"), variant=variant)
 
-    def _load(self, owner_key: str, game_id: str | None) -> GameState | None:
+    async def _load(self, owner_key: str, game_id: str | None) -> GameState | None:
         if game_id is None:
             return None
         try:
-            return self._games.load_game(owner_key, game_id)
+            return await self._games.load_game(owner_key, game_id)
         except LookupError:
             return None
 
@@ -2164,7 +2278,7 @@ class ConversationService:
         words = [word for word in text.split() if word not in {"—", "-"}]
         return Speech(text=f"Повторяю: {text}", tts="Повторяю медленно. " + ", ".join(words))
 
-    def _record(
+    async def _record(
         self,
         owner_key: str,
         routed: RoutedCommand,
@@ -2186,7 +2300,9 @@ class ConversationService:
         command_kind = "empty" if empty else "confirmation" if confirmation else effective_kind.value
         routing_outcome = "empty" if empty else "confirmation" if confirmation else _routing_outcome(effective_kind)
         resolved_request_key = usage_request_key(request.skill_id, request.session_id, request.message_id)
-        with session_scope(self._session_factory) as session:
+        legal_move_count = board.legal_moves.count() if board is not None else 0
+
+        def write(session: Session) -> None:
             UsageRepository(session).record_request(
                 owner_key,
                 request.skill_id,
@@ -2208,9 +2324,11 @@ class ConversationService:
                     "confirmation" if confirmation else resolution.status if resolution is not None else effective_kind,
                     confidence=resolution.confidence if resolution is not None else 0.0,
                     candidate_count=len(resolution.candidates) if resolution is not None else 0,
-                    legal_move_count=board.legal_moves.count() if board is not None else 0,
+                    legal_move_count=legal_move_count,
                     request_key=resolved_request_key,
                 )
+
+        await run_transaction(self._session_factory, write)
 
 
 # Commands that are about a game, not about the puzzle that happens to be open.

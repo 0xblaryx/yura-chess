@@ -440,6 +440,8 @@ class GameRepository:
         owner_key: str,
         game_id: str | None = None,
         traffic_source: TrafficSource = "real",
+        *,
+        for_update: bool = False,
     ) -> tuple[RequestReplayRow, bool]:
         """Claim the replay key and report whether this call is the one that claimed it.
 
@@ -447,7 +449,7 @@ class GameRepository:
         replay or resume it instead of applying it again. A matching key with a
         different fingerprint is rejected without touching the game.
         """
-        existing = self._find_replay(skill_id, session_id, message_id)
+        existing = self._find_replay(skill_id, session_id, message_id, for_update=for_update)
         if existing is not None:
             return self._verify_replay(existing, request_fingerprint, owner_key), False
 
@@ -551,7 +553,7 @@ class GameRepository:
             RequestReplayRow.message_id == message_id,
         )
         if for_update:
-            statement = statement.with_for_update()
+            statement = statement.with_for_update().execution_options(populate_existing=True)
         return self._session.scalars(statement).one_or_none()
 
     @staticmethod

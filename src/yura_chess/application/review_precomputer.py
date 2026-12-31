@@ -20,7 +20,6 @@ from typing import Literal
 
 import chess
 from sqlalchemy.orm import Session, sessionmaker
-from starlette.concurrency import run_in_threadpool
 
 from yura_chess.application.review_service import REVIEW_CANDIDATES, board_before, player_position_hashes
 from yura_chess.application.training_service import PositionSearch
@@ -36,7 +35,7 @@ from yura_chess.domain.game import GameState, GameStatus, PlayerColor
 from yura_chess.engine.stockfish import EngineSearchTimeoutError, EngineUnavailableError
 from yura_chess.settings import Settings
 from yura_chess.storage.analysis_repository import AnalysisRepository
-from yura_chess.storage.database import run_transaction_with_deadlock_retry, session_scope
+from yura_chess.storage.database import run_transaction
 from yura_chess.storage.game_repository import GameRepository
 
 logger = logging.getLogger(__name__)
@@ -100,6 +99,7 @@ class ReviewPrecomputer:
         self._active_jobs: dict[tuple[str, str], _ReviewJob] = {}
         self._foreground_counts: dict[tuple[str, str], int] = {}
         self._active_plies: dict[tuple[str, str], dict[int, asyncio.Event]] = {}
+        self._ply_versions: dict[tuple[str, str], int] = {}
         self._wakeup = asyncio.Event()
         self._stop_event = asyncio.Event()
         self._running = False
@@ -199,11 +199,16 @@ class ReviewPrecomputer:
         remaining = self._foreground_counts.get(key, 0) - 1
         if remaining <= 0:
             self._foreground_counts.pop(key, None)
+            self._prune_ply_version(key)
         else:
             self._foreground_counts[key] = remaining
 
     def is_foreground_active(self, key: tuple[str, str]) -> bool:
         return self._foreground_counts.get(key, 0) > 0
+
+    def ply_version(self, owner_key: str, game_id: str) -> int:
+        """Monotonic counter bumped whenever any worker persists a ply for this game."""
+        return self._ply_versions.get((owner_key, game_id), 0)
 
     def begin_ply(self, owner_key: str, game_id: str, ply: int) -> asyncio.Event | None:
         """Claim one ply for valuation, or return the event of an active peer valuing it."""
@@ -215,17 +220,25 @@ class ReviewPrecomputer:
         per_game[ply] = asyncio.Event()
         return None
 
-    def end_ply(self, owner_key: str, game_id: str, ply: int) -> None:
+    def end_ply(self, owner_key: str, game_id: str, ply: int, *, saved: bool = False) -> None:
         """Release a claimed ply and wake any waiters."""
         key = (owner_key, game_id)
+        if saved:
+            self._ply_versions[key] = self._ply_versions.get(key, 0) + 1
         per_game = self._active_plies.get(key)
         if per_game is None:
+            self._prune_ply_version(key)
             return
         event = per_game.pop(ply, None)
         if not per_game:
             self._active_plies.pop(key, None)
         if event is not None:
             event.set()
+        self._prune_ply_version(key)
+
+    def _prune_ply_version(self, key: tuple[str, str]) -> None:
+        if key not in self._foreground_counts and key not in self._active_plies and key not in self._active_jobs:
+            self._ply_versions.pop(key, None)
 
     def _is_expired(self, job: _ReviewJob) -> bool:
         return monotonic() - job.enqueued_at >= self._job_ttl_seconds
@@ -327,7 +340,7 @@ class ReviewPrecomputer:
         self._active_jobs[job.key] = job
         try:
             try:
-                loaded = await run_in_threadpool(self._load_missing, job)
+                loaded = await self._load_missing(job)
             except Exception:  # noqa: BLE001 - background work must never crash the worker
                 logger.warning("background review load failed", exc_info=True)
                 return "invalid", 0
@@ -346,13 +359,15 @@ class ReviewPrecomputer:
                     return "paused", valued
                 if self.begin_ply(job.owner_key, job.game_id, ply) is not None:
                     return "paused", valued
+                saved = False
                 try:
                     status = await self._value_one_ply(job, game, ply)
+                    saved = status == "saved"
                 except Exception:  # noqa: BLE001 - keep the worker healthy across unexpected errors
                     logger.warning("background review valuation failed", exc_info=True)
                     return "invalid", valued
                 finally:
-                    self.end_ply(job.owner_key, job.game_id, ply)
+                    self.end_ply(job.owner_key, job.game_id, ply, saved=saved)
                 if status == "busy":
                     return "busy", valued
                 if status == "paused":
@@ -367,16 +382,22 @@ class ReviewPrecomputer:
             return "done", valued
         finally:
             self._active_jobs.pop(job.key, None)
+            self._prune_ply_version(job.key)
 
-    def _load_missing(self, job: _ReviewJob) -> tuple[GameState, list[int]] | None:
-        with session_scope(self._session_factory) as session:
+    async def _load_missing(self, job: _ReviewJob) -> tuple[GameState, list[int]] | None:
+        def load(session: Session) -> tuple[GameState, tuple[AnalysisCheckpoint, ...]] | None:
             try:
                 game = GameRepository(session).load(job.game_id, job.owner_key)
             except LookupError:
                 return None
             if game.status is GameStatus.ACTIVE or game.revision != job.expected_revision:
                 return None
-            stored = AnalysisRepository(session).list_for_game(game.id, job.owner_key)
+            return game, AnalysisRepository(session).list_for_game(game.id, job.owner_key)
+
+        loaded = await run_transaction(self._session_factory, load)
+        if loaded is None:
+            return None
+        game, stored = loaded
         expected_hashes = player_position_hashes(game)
         known = {
             point.ply
@@ -424,10 +445,10 @@ class ReviewPrecomputer:
                 skill_level=self._settings.engine_analysis_skill_level,
             ),
         )
-        persisted = await run_in_threadpool(self._persist_checkpoint, job, ply, move_uci, checkpoint)
+        persisted = await self._persist_checkpoint(job, ply, move_uci, checkpoint)
         return "saved" if persisted else "invalid"
 
-    def _persist_checkpoint(
+    async def _persist_checkpoint(
         self,
         job: _ReviewJob,
         ply: int,
@@ -446,7 +467,7 @@ class ReviewPrecomputer:
             AnalysisRepository(session).upsert(checkpoint, preserve_existing=True)
             return True
 
-        return run_transaction_with_deadlock_retry(self._session_factory, write)
+        return await run_transaction(self._session_factory, write, retry_deadlock=True)
 
     async def _analyse_background(self, board: chess.Board) -> PositionAnalysis | None:
         search_time = self._settings.engine_review_time_seconds

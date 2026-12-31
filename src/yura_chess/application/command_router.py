@@ -1114,18 +1114,36 @@ _PREFERENCE_PATTERNS: tuple[tuple[PreferenceChange, re.Pattern[str]], ...] = (
 # Coaching phrases are read before the control table: «где я ошибся» and «как
 # оценивается позиция» would otherwise be heard as position questions.
 _TRAINING_PATTERNS: tuple[tuple[TrainingQuestion, re.Pattern[str]], ...] = (
+    # Explicit trainer-disable runs before trainer-enable so negated coaching
+    # commands («не будь тренером», «не тренируй меня», «выключи режим тренера»)
+    # turn the trainer off; explicit trainer-enable runs before passive
+    # «без подсказок» so «не могу играть без подсказок включи режим тренера»
+    # turns coaching on; hint-disable runs before HINT with strict word
+    # boundaries so «мне надо подсказку» / «почему ты не подсказываешь» stay HINT.
+    (
+        TrainingQuestion.DISABLE,
+        re.compile(
+            r"\b(?:выключи|отключи|убери)\w*(?: режим)? тренер|"
+            r"\b(?:не|не надо|не нужно|не хочу|хватит|перестань|отмени)\s+"
+            r"(?:(?:включа|запуска)\w*\s+|(?:быть|будь)\s+)?(?:режим\w*\s+)?тренер\w*|"
+            r"\b(?:не|не надо|не нужно|не хочу|хватит|перестань)\s+(?:меня\s+)?тренир(?:уй|ова)\w*|"
+            r"^выключи (?:режим трения|стримеры)$"
+        ),
+    ),
     (
         TrainingQuestion.ENABLE,
         re.compile(
-            r"(включи|запусти|давай)\w*( режим)? тренер|^режим тренера$|будь тренером|тренируй|"
+            r"\b(?:включи|запусти|давай)\w*(?: режим)? тренер|^режим тренера$|"
+            r"\b(?:по)?будь тренером\b|\b(?:по)?тренируй\w*|"
             r"^включи режим трения$"
         ),
     ),
     (
         TrainingQuestion.DISABLE,
         re.compile(
-            r"(выключи|отключи|убери)\w*( режим)? тренер|без подсказок|играй честно|"
-            r"^выключи (?:режим трения|стримеры)$"
+            r"^(?!.*\bне (?:могу|умею|получается)\b.*\bбез подсказок\b).*\bбез подсказок\b|\bиграй честно\b|"
+            r"\b(?:выключи|отключи|убери|хватит|не надо|не нужно|не хочу|не давай)\w*(?:\s+мне)?\s+подсказ\w*|"
+            r"^(?!.*\b(?:почему|зачем|отчего|разве|неужели)\b.*\bне\s+(?:подсказыва|совету)\w*).*\bне\s+(?:подсказыва|совету)\w*"
         ),
     ),
     (TrainingQuestion.KEEP_MOVE, re.compile(r"оставить мой ход|оставь мой ход|оставляю ход")),
