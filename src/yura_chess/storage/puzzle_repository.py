@@ -78,10 +78,11 @@ class PuzzleRepository:
         self._session = session
 
     def load_profile(self, owner_key: str, for_update: bool = False) -> PuzzleProfile:
-        row = self._find_profile(owner_key, for_update=for_update)
+        row = self._find_profile(owner_key, for_update=False)
         if row is None and for_update:
             statement = mysql_insert(PuzzleProfileRow).values(owner_key=owner_key)
             self._session.execute(statement.on_duplicate_key_update(owner_key=statement.inserted.owner_key))
+        if for_update:
             row = self._find_profile(owner_key, for_update=True)
         if row is None:
             return PuzzleProfile(owner_key=owner_key)

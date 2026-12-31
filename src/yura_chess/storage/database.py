@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -22,6 +24,7 @@ logger = logging.getLogger(__name__)
 
 REQUIRED_TABLES = frozenset(Base.metadata.tables)
 _MARIADB_DEADLOCK_CODE = 1213
+_MARIADB_DEADLOCK_MAX_ATTEMPTS = 5
 _DEFAULT_DB_THREAD_LIMIT = 10
 _DB_LIMITERS: WeakKeyDictionary[asyncio.AbstractEventLoop, anyio.CapacityLimiter] = WeakKeyDictionary()
 
@@ -84,15 +87,16 @@ def run_transaction_with_deadlock_retry[T](
     session_factory: sessionmaker[Session],
     operation: Callable[[Session], T],
 ) -> T:
-    """Run one short transaction, retrying one MariaDB deadlock in a fresh session."""
-    for attempt in range(2):
+    """Run one short transaction, retrying transient MariaDB deadlocks in fresh sessions."""
+    for attempt in range(_MARIADB_DEADLOCK_MAX_ATTEMPTS):
         try:
             with session_scope(session_factory) as session:
                 result = operation(session)
             return result
         except OperationalError as error:
-            if attempt == 1 or not _is_mariadb_deadlock(error):
+            if attempt == _MARIADB_DEADLOCK_MAX_ATTEMPTS - 1 or not _is_mariadb_deadlock(error):
                 raise
+            time.sleep(0.005 * (attempt + 1) + random.uniform(0.0, 0.01))
     raise AssertionError("deadlock retry loop did not return or raise")
 
 

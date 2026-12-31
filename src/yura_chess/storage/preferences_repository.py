@@ -46,12 +46,14 @@ class PreferencesRepository:
         self._session = session
 
     def load(self, owner_key: str, for_update: bool = False) -> PlayerPreferences:
-        row = self._find_row(owner_key, for_update=for_update)
+        row = self._find_row(owner_key, for_update=False)
         if row is None and for_update:
-            # MariaDB serialises this per primary key without the deadlock-prone
-            # insert/savepoint race that two first-time Alice sessions can hit.
+            # Ensure the row exists BEFORE taking FOR UPDATE: locking a missing primary
+            # key first acquires an InnoDB gap lock that deadlocks concurrent first-time
+            # sessions inserting different owner_keys into the same empty gap.
             statement = mysql_insert(PlayerPreferencesRow).values(owner_key=owner_key)
             self._session.execute(statement.on_duplicate_key_update(owner_key=statement.inserted.owner_key))
+        if for_update:
             row = self._find_row(owner_key, for_update=True)
         if row is None:
             return PlayerPreferences(owner_key=owner_key)
