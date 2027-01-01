@@ -74,6 +74,7 @@ from yura_chess.presentation.move_speech import (
     describe_move,
     join_choices,
     spell_square,
+    spell_squares,
     spoken_candidate,
 )
 from yura_chess.presentation.player_stats import personal_summary
@@ -409,14 +410,15 @@ class ConversationService:
         record_repeat = route(utterance).kind not in {CommandKind.REPEAT_REPLY, CommandKind.REPEAT_SLOW}
         if record_repeat:
             # Stored before the pauses are added, so a repeat reads words rather
-            # than speech markup.
-            reply = replace(reply, state=replace(reply.state, last_reply=reply.speech.spoken()[:512]))
+            # than speech markup; long square-heavy replies store compact text
+            # so they stay within Alice's 1024-byte session_state budget.
+            reply = replace(reply, state=replace(reply.state, last_reply=_stored_last_reply(reply.speech)))
         # A settings command answers with the preferences it just stored.
         effective = reply.preferences or preferences
         speech = self._format_speech(reply.speech, reply, effective)
         variant = reply.variant
         if variant is not None:
-            variant_last = variant.speech.spoken()[:512] if record_repeat else reply.state.last_reply
+            variant_last = _stored_last_reply(variant.speech) if record_repeat else reply.state.last_reply
             variant = replace(
                 variant,
                 speech=self._format_speech(variant.speech, reply, effective),
@@ -768,9 +770,12 @@ class ConversationService:
         )
 
         if routed.kind is CommandKind.REPEAT_REPLY:
-            speech = (
-                Speech.of(state.last_reply) if state.last_reply is not None else Speech.of("Пока нечего повторять.")
-            )
+            if state.last_reply is not None:
+                speech = Speech.of(state.last_reply)
+            elif open_puzzle is not None:
+                speech = self._puzzles.present(open_puzzle, lead="Повторяю. ").speech
+            else:
+                speech = Speech.of("Пока нечего повторять.")
             return ConversationReply(speech, state)
         if routed.kind is CommandKind.REPEAT_SLOW:
             repeat_state = replace(
@@ -779,13 +784,18 @@ class ConversationService:
                 review_question=state.review_question,
                 review_game_id=state.review_game_id,
             )
-            if state.last_reply is None:
+            repeat_text = (
+                state.last_reply
+                if state.last_reply is not None
+                else (self._puzzles.present(open_puzzle).speech.text if open_puzzle is not None else None)
+            )
+            if repeat_text is None:
                 return ConversationReply(
                     Speech.of("Пока нечего повторять."),
                     self._with_game(repeat_state, game) if game is not None else repeat_state,
                 )
             return ConversationReply(
-                self._slow_repeat(state.last_reply),
+                self._slow_repeat(repeat_text),
                 self._with_game(repeat_state, game) if game is not None else repeat_state,
             )
 
@@ -2305,7 +2315,7 @@ class ConversationService:
 
     @staticmethod
     def _slow_repeat(text: str) -> Speech:
-        words = [word for word in text.split() if word not in {"—", "-"}]
+        words = [word for word in spell_squares(text).split() if word not in {"—", "-"}]
         return Speech(text=f"Повторяю: {text}", tts="Повторяю медленно. " + ", ".join(words))
 
     async def _record(
@@ -2359,6 +2369,19 @@ class ConversationService:
                 )
 
         await run_transaction(self._session_factory, write)
+
+
+_COMPACT_LAST_REPLY_BYTES = 400
+
+
+def _stored_last_reply(speech: Speech) -> str:
+    """Store compact algebraic squares when expanded Cyrillic TTS would threaten Alice's 1024-byte state limit."""
+    spoken = speech.spoken()
+    if len(spoken.encode("utf-8")) > _COMPACT_LAST_REPLY_BYTES and (
+        speech.tts is None or speech.tts == spell_squares(speech.text)
+    ):
+        return speech.text[:512]
+    return spoken[:512]
 
 
 # Commands that are about a game, not about the puzzle that happens to be open.

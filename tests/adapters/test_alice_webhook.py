@@ -653,6 +653,77 @@ async def test_slow_repeat_survives_alice_session_state(
     assert repeated["response"]["tts"].startswith("Повторяю медленно.")
 
 
+async def test_long_practice_puzzle_repeat_survives_alice_session_state(
+    session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import random
+
+    from yura_chess.domain.puzzle import catalogue
+    from yura_chess.presentation.move_speech import SQUARE_PATTERN
+
+    dense = next(puzzle for puzzle in catalogue() if puzzle.id == "00Rue")
+    monkeypatch.setattr(random.Random, "choice", lambda self, seq: dense if dense in seq else seq[0])
+
+    async with build_client(session_factory) as client:
+        started = (await client.post("/alice/webhook", json=alice_request(1, new=True))).json()
+        opened = (
+            await client.post(
+                "/alice/webhook",
+                json=alice_request(
+                    2,
+                    command="дай мне пожалуйста следующую задачу на вилку чтобы еще немного потренироваться",
+                    state=started["user_state_update"],
+                    session_state=started["session_state"],
+                ),
+            )
+        ).json()
+        assert opened["session_state"].get("last_reply")
+        assert len(json.dumps(opened["session_state"], ensure_ascii=False).encode("utf-8")) <= STATE_LIMIT_BYTES
+
+        user_state = opened.get("user_state_update") or started["user_state_update"]
+        repeated = (
+            await client.post(
+                "/alice/webhook",
+                json=alice_request(
+                    3,
+                    command="повтори",
+                    state=user_state,
+                    session_state=opened["session_state"],
+                ),
+            )
+        ).json()
+        slow = (
+            await client.post(
+                "/alice/webhook",
+                json=alice_request(
+                    4,
+                    command="повтори медленно",
+                    state=user_state,
+                    session_state=repeated["session_state"],
+                ),
+            )
+        ).json()
+        fallback = (
+            await client.post(
+                "/alice/webhook",
+                json=alice_request(
+                    5,
+                    command="повтори",
+                    state=user_state,
+                    session_state={k: v for k, v in opened["session_state"].items() if k != "last_reply"},
+                ),
+            )
+        ).json()
+
+    assert "У " in repeated["response"]["text"]
+    assert not SQUARE_PATTERN.search(repeated["response"]["tts"])
+    assert slow["response"]["tts"].startswith("Повторяю медленно.")
+    assert not SQUARE_PATTERN.search(slow["response"]["tts"])
+    assert "У " in fallback["response"]["text"]
+    assert "Пока нечего повторять" not in fallback["response"]["text"]
+
+
 async def test_the_help_menu_and_the_full_catalogue_survive_alice_session_state(
     session_factory: sessionmaker[Session],
     database_engine: Engine,
