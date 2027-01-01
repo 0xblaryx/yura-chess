@@ -318,7 +318,11 @@ _TRIGGER_WORDS = frozenset(
         "нам",
         "пожалуйста",
         "алиса",
+        "алис",
         "юра",
+        "открой",
+        "покажи",
+        "прочитай",
         "подскажи",
         "расскажи",
         "скажи",
@@ -357,6 +361,14 @@ _TRIGGER_WORDS = frozenset(
 _NEXT = re.compile(r"^(дальше|далее|еще|ещё|следующ\w*|дальнейшее)$")
 _PREVIOUS = re.compile(r"^(назад|обратно|предыдущ\w*)$")
 _RESTART = re.compile(r"^(сначала|с начала|заново|в начало|начало)$")
+_OTHER_SECTION = re.compile(
+    r"^(?:(?:алиса|алис|юра) )?(?:(?:выбрать |открой |покажи |давай )?другой(?: раздел)?|"
+    r"другие разделы|список разделов|к разделам)(?: пожалуйста)?$"
+)
+_SECTION_TOPIC_PHRASE = re.compile(
+    r"^(?:(?:алиса|алис|юра) )?(?:(?:открой|покажи|прочитай|давай) )?"
+    r"раздел(?: справки)? (?P<topic>[а-яa-z]+)(?: пожалуйста)?$"
+)
 
 _CONTINUATION = " Скажите «дальше»."
 _ENDING = " Конец раздела. Назовите другой или скажите «выйти из справки»."
@@ -427,19 +439,25 @@ def navigate(utterance: str, state: HelpState, mode: HelpMode) -> HelpAnswer | N
         return _render(state.topic, state.page - 1, mode)
     if _RESTART.match(text):
         return _render(state.topic, 0, mode)
+    if _OTHER_SECTION.fullmatch(text):
+        return _menu(mode)
     return None
 
 
 def bare_topic(utterance: str, mode: HelpMode) -> HelpAnswer | None:
-    """Open a section named on its own, e.g. «ходы» after the menu offered it.
+    """Open a section named on its own or via explicit «раздел <тема>» while help is open.
 
-    Only a single word counts, so «какая позиция» stays a question about the
-    board even while the help is open.
+    Preserves the single-word rule for undecorated utterances so real commands
+    like «алиса рокировка» or «алиса подсказка» are never swallowed by prefix aliases.
     """
-    words = normalize(utterance).words
-    if len(words) != 1:
+    normalized = normalize(utterance)
+    if len(normalized.words) == 1:
+        topic = _match_topic(list(normalized.words))
+        return None if topic is None else _render(topic, 0, mode)
+    match = _SECTION_TOPIC_PHRASE.fullmatch(normalized.text)
+    if match is None:
         return None
-    topic = _match_topic(list(words))
+    topic = _match_topic([match.group("topic")])
     return None if topic is None else _render(topic, 0, mode)
 
 

@@ -12,7 +12,7 @@ import pytest
 
 from yura_chess.adapters.alice.models import TEXT_LIMIT, TTS_LIMIT
 from yura_chess.domain.preferences import PauseStyle
-from yura_chess.presentation.help_speech import SKILL_INTRO, HelpMode, HelpTopic, answer_help, navigate
+from yura_chess.presentation.help_speech import SKILL_INTRO, HelpMode, HelpTopic, answer_help, bare_topic, navigate
 from yura_chess.presentation.move_speech import add_pauses
 
 
@@ -243,3 +243,41 @@ def test_bare_i_cannot_play_opens_rules_and_unknown_topic_remains_unknown() -> N
 
     unknown = answer_help("помощь про часы", HelpMode.GAME)
     assert "Такого раздела в справке нет" in unknown.speech.text
+
+
+def test_help_section_prefix_genitive_and_other_section_navigation() -> None:
+    for utterance in ("справки", "алиса справки", "алис справки", "открой раздел справки"):
+        menu = answer_help(utterance, HelpMode.GAME)
+        assert menu.state is not None
+        assert menu.state.topic is None
+        assert "Такого раздела" not in menu.speech.text
+
+    for utterance in ("раздел ходы", "раздел справки ходы", "открой раздел ходы"):
+        opened = answer_help(utterance, HelpMode.GAME)
+        assert opened.state is not None
+        assert opened.state.topic is HelpTopic.MOVES
+        bare = bare_topic(utterance, HelpMode.GAME)
+        assert bare is not None
+        assert bare.state is not None
+        assert bare.state.topic is HelpTopic.MOVES
+
+    assert bare_topic("раздел задачи", HelpMode.GAME) is not None
+    for non_section in (
+        "покажи позицию",
+        "открой задачи",
+        "алиса рокировка",
+        "рокировка пожалуйста",
+        "алиса ходи",
+        "алиса подсказка",
+        "алиса реванш",
+    ):
+        assert bare_topic(non_section, HelpMode.GAME) is None
+
+    rules = answer_help("правила", HelpMode.GAME)
+    assert rules.state is not None
+    for utterance in ("другой", "другой раздел", "список разделов"):
+        back_to_menu = navigate(utterance, rules.state, HelpMode.GAME)
+        assert back_to_menu is not None
+        assert back_to_menu.state is not None
+        assert back_to_menu.state.topic is None
+        assert "Разделы справки" in back_to_menu.speech.text

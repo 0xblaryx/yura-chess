@@ -4642,6 +4642,36 @@ async def test_turn_nudge_is_turn_aware_and_does_not_abandon_open_puzzle(
     assert "Мой ход." in resumed.speech.text
 
 
+async def test_open_help_allows_decorated_real_commands_and_explicit_section_prefixes(
+    session_factory: sessionmaker[Session],
+    offline_settings: Settings,
+) -> None:
+    with session_scope(session_factory) as session:
+        repo = GameRepository(session)
+        castle_game = repo.create_game(OWNER, PlayerColor.WHITE, initial_fen="4k3/8/8/8/8/8/8/4K2R w K - 0 1")
+
+    conversation = subject(session_factory, offline_settings)
+    menu = await conversation.handle(
+        OWNER, "справка", context(1), ConversationState(castle_game.id, castle_game.revision)
+    )
+    assert menu.state.help is not None
+
+    # Decorated castling command must play e1g1 rather than opening help «факты».
+    castled = await conversation.handle(OWNER, "алиса рокировка", context(2), menu.state)
+    assert castled.state.help is None
+    with session_scope(session_factory) as session:
+        after_castle = GameRepository(session).load(castle_game.id, OWNER)
+    assert after_castle.moves[0] == "e1g1"
+
+    # Explicit «раздел справки ходы» and «другой» navigate inside open help cleanly.
+    reopened = await conversation.handle(OWNER, "справки", context(3), castled.state)
+    assert reopened.state.help is not None and reopened.state.help.topic is None
+    moves_help = await conversation.handle(OWNER, "раздел справки ходы", context(4), reopened.state)
+    assert moves_help.state.help is not None and moves_help.state.help.topic is HelpTopic.MOVES
+    other = await conversation.handle(OWNER, "другой", context(5), moves_help.state)
+    assert other.state.help is not None and other.state.help.topic is None
+
+
 @pytest.mark.parametrize("start_phrase", ["давай еще в шахматы", "давай начнем партию"])
 async def test_generic_start_phrases_confirm_before_resigning_saved_game_on_resume_prompt(
     start_phrase: str,
