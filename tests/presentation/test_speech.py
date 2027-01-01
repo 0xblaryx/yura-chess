@@ -30,7 +30,9 @@ from yura_chess.presentation.move_speech import (
     spell_square,
 )
 from yura_chess.presentation.position_speech import (
-    PAGE_COUNT,
+    POSITION_DONE,
+    POSITION_IDLE,
+    POSITION_NEXT_SIDE,
     PositionQuery,
     answer_position_query,
     read_board,
@@ -186,27 +188,73 @@ def test_all_pieces_of_one_side_can_be_asked_for() -> None:
     assert answer.speech.text == "У черных: король e8."
 
 
-def test_whole_position_is_read_in_groups_with_a_continuation() -> None:
+def test_whole_position_is_read_side_by_side_with_continuation_and_terminal_end() -> None:
     board = chess.Board()
-    first = answer_position_query("какая позиция", board)
-    second = answer_position_query("дальше", board, page=first.page)
+    first = answer_position_query("какая позиция", board, player=chess.WHITE)
+    second = answer_position_query("дальше", board, page=first.page, player=chess.WHITE)
+    third = answer_position_query("дальше", board, page=second.page, player=chess.WHITE)
+    legacy = answer_position_query("дальше", board, page=3, player=chess.WHITE)
 
     assert first.query is PositionQuery.WHOLE_BOARD
-    assert first.page == 0 and first.has_next
-    assert "Восьмая горизонталь" in first.speech.text and "Седьмая горизонталь" in first.speech.text
-    assert second.page == 1
-    assert "Вторая горизонталь" in second.speech.text and "Первая горизонталь" in second.speech.text
-    assert read_board(board, 0).speech == first.speech
+    assert first.page == POSITION_NEXT_SIDE and first.has_next
+    assert first.speech.text.startswith("У белых:")
+    assert "Скажите «дальше», чтобы услышать фигуры черных." in first.speech.text
+    assert second.page == POSITION_DONE and not second.has_next
+    assert second.speech.text.startswith("У черных:")
+    assert "дальше" not in second.speech.text
+    assert third.page == POSITION_DONE and not third.has_next
+    assert "уже прочитана" in third.speech.text
+    assert legacy == third
+    assert read_board(board, POSITION_IDLE, first_side=chess.WHITE).speech == first.speech
 
 
-def test_empty_ranks_are_skipped_so_a_sparse_position_takes_fewer_pages() -> None:
-    only = read_board(chess.Board(CASTLING_FEN))
+def test_player_side_is_read_first_even_when_opponent_is_to_move() -> None:
+    board = chess.Board()  # White to move, player is Black.
+    first = answer_position_query("какая позиция", board, player=chess.BLACK)
+    second = answer_position_query("дальше", board, page=first.page, player=chess.BLACK)
 
-    assert not only.has_next
-    assert "пуста" not in only.speech.text
-    assert only.speech.text == (
-        "Восьмая горизонталь: черные — король e8. Первая горизонталь: белые — ладья a1, король e1, ладья h1."
-    )
+    assert first.speech.text.startswith("У черных:")
+    assert "фигуры белых" in first.speech.text
+    assert second.speech.text.startswith("У белых:")
+
+
+def test_sparse_and_dense_piece_threshold_boundary_and_unequal_sides() -> None:
+    # Exactly 12 pieces: single turn, both sides, terminal cursor.
+    twelve = chess.Board("4k3/ppp5/8/8/8/8/PPPPPP2/R3K3 w - - 0 1")
+    assert twelve.occupied.bit_count() == 12
+    sparse = read_board(twelve, first_side=chess.WHITE)
+    assert not sparse.has_next
+    assert sparse.page == POSITION_DONE
+    assert "У белых:" in sparse.speech.text and "У черных:" in sparse.speech.text
+    assert "дальше" not in sparse.speech.text
+    after_sparse = answer_position_query("дальше", twelve, page=sparse.page, player=chess.WHITE)
+    assert "уже прочитана" in after_sparse.speech.text
+
+    # Exactly 13 pieces across both sides: two turns.
+    thirteen = chess.Board("4k3/pppp4/8/8/8/8/PPPPPP2/R3K3 w - - 0 1")
+    assert thirteen.occupied.bit_count() == 13
+    dense = read_board(thirteen, first_side=chess.WHITE)
+    assert dense.has_next
+    assert dense.page == POSITION_NEXT_SIDE
+    assert dense.speech.text.startswith("У белых:")
+    assert "У черных:" not in dense.speech.text
+
+    # 13 pieces on one side only: no empty second page.
+    one_side = chess.Board("8/8/8/8/8/8/PPPPPPPP/RNBQK3 w - - 0 1")
+    assert one_side.occupied.bit_count() == 13
+    single = read_board(one_side, first_side=chess.BLACK)
+    assert not single.has_next
+    assert single.page == POSITION_DONE
+    assert single.speech.text.startswith("У белых:")
+    assert "фигур нет" not in single.speech.text
+
+
+def test_standalone_next_from_idle_reads_first_side_instead_of_skipping_it() -> None:
+    board = chess.Board()
+    started = answer_position_query("дальше", board, page=POSITION_IDLE, player=chess.WHITE)
+
+    assert started.page == POSITION_NEXT_SIDE and started.has_next
+    assert started.speech.text.startswith("У белых:")
 
 
 @pytest.mark.parametrize(
@@ -215,40 +263,33 @@ def test_empty_ranks_are_skipped_so_a_sparse_position_takes_fewer_pages() -> Non
 )
 def test_an_explicit_whole_board_request_is_read_without_a_continuation(utterance: str) -> None:
     board = chess.Board(DENSE_FEN)
-    answer = answer_position_query(utterance, board)
+    answer = answer_position_query(utterance, board, player=chess.WHITE)
 
     assert answer.query is PositionQuery.WHOLE_BOARD
+    assert answer.page == POSITION_DONE
     assert not answer.has_next
     assert "дальше" not in answer.speech.text
-    assert "Восьмая горизонталь" in answer.speech.text and "Первая горизонталь" in answer.speech.text
+    assert "У белых:" in answer.speech.text and "У черных:" in answer.speech.text
     assert len(answer.speech.spoken()) < TTS_LIMIT
 
 
 def test_a_fresh_board_request_restarts_from_the_top() -> None:
     board = chess.Board(DENSE_FEN)
-    paged = answer_position_query("дальше", board, page=1)
-    again = answer_position_query("какая позиция", board, page=paged.page)
+    paged = answer_position_query("дальше", board, page=POSITION_NEXT_SIDE, player=chess.WHITE)
+    again = answer_position_query("какая позиция", board, page=paged.page, player=chess.WHITE)
 
-    assert paged.page == 2
-    assert again.page == 0
-    assert "Восьмая горизонталь" in again.speech.text
+    assert paged.page == POSITION_DONE
+    assert again.page == POSITION_NEXT_SIDE
+    assert again.speech.text.startswith("У белых:")
 
 
 @pytest.mark.parametrize("utterance", ["еще раз позицию", "повтори позицию"])
 def test_asking_for_the_position_again_rereads_it_instead_of_continuing(utterance: str) -> None:
     board = chess.Board(DENSE_FEN)
-    answer = answer_position_query(utterance, board, page=1)
+    answer = answer_position_query(utterance, board, page=POSITION_NEXT_SIDE, player=chess.WHITE)
 
-    assert answer.page == 0
-    assert "Восьмая горизонталь" in answer.speech.text
-
-
-def test_a_page_past_the_last_one_is_clamped_to_the_last() -> None:
-    last = read_board(chess.Board(), PAGE_COUNT - 1)
-
-    assert not last.has_next
-    assert "дальше" not in last.speech.text
-    assert "Первая горизонталь" in last.speech.text
+    assert answer.page == POSITION_NEXT_SIDE
+    assert answer.speech.text.startswith("У белых:")
 
 
 def test_a_board_without_pieces_says_so_instead_of_reading_ranks() -> None:
@@ -256,6 +297,7 @@ def test_a_board_without_pieces_says_so_instead_of_reading_ranks() -> None:
 
     assert answer.query is PositionQuery.WHOLE_BOARD
     assert not answer.has_next
+    assert answer.page == POSITION_IDLE
     assert answer.speech.text == "На доске нет фигур."
 
 
@@ -263,19 +305,58 @@ def test_a_possessive_names_the_side_when_the_asker_colour_is_known() -> None:
     board = chess.Board(CASTLING_FEN)
     mine = answer_position_query("где моя ладья", board, player=chess.WHITE)
     yours = answer_position_query("где твоя ладья", board, player=chess.BLACK)
+    opponent_king = answer_position_query("где король соперника", board, player=chess.WHITE)
+    my_opponent_king = answer_position_query("где король моего соперника", board, player=chess.WHITE)
+    my_opponent_king_black = answer_position_query("где король моего соперника", board, player=chess.BLACK)
+    relayed_king = answer_position_query("спроси у юры где мой король", board, player=chess.WHITE)
     unknown = answer_position_query("где моя ладья", board)
 
     assert mine.query is PositionQuery.PIECE_KIND
     assert mine.speech.text == "Белые ладьи: a1, h1."
     assert yours.speech.text == "Белые ладьи: a1, h1."
-    assert "ладьи черных нет" in unknown.speech.text
+    assert opponent_king.query is PositionQuery.PIECE_KIND
+    assert opponent_king.speech.text == "Черные короли: e8."
+    assert my_opponent_king.speech.text == "Черные короли: e8."
+    assert my_opponent_king_black.speech.text == "Белые короли: e1."
+    assert relayed_king.speech.text == "Белые короли: e1."
+    assert unknown.speech.text == "Белые ладьи: a1, h1; ладьи черных нет."
 
 
-@pytest.mark.parametrize("utterance", ["какая моя позиция", "покажи мне позицию"])
+@pytest.mark.parametrize(
+    ("utterance", "player", "expected_prefix"),
+    [
+        ("где мои фигуры", chess.WHITE, "У белых:"),
+        ("какие у меня фигуры", chess.BLACK, "У черных:"),
+        ("мои фигуры", chess.BLACK, "У черных:"),
+        ("где твои фигуры", chess.WHITE, "У черных:"),
+        ("где на доске твои фигуры", chess.WHITE, "У черных:"),
+        ("какие фигуры у тебя на доске", chess.WHITE, "У черных:"),
+        ("какие у тебя фигуры", chess.WHITE, "У черных:"),
+        ("где фигуры соперника", chess.WHITE, "У черных:"),
+        ("фигуры соперника", chess.BLACK, "У белых:"),
+        ("прочитай соперника", chess.WHITE, "У черных:"),
+        ("ваши фигуры", chess.WHITE, "У черных:"),
+    ],
+)
+def test_owned_and_opponent_side_queries_read_the_requested_side(
+    utterance: str, player: chess.Color, expected_prefix: str
+) -> None:
+    board = chess.Board()
+    answer = answer_position_query(utterance, board, player=player)
+
+    assert answer.query is PositionQuery.SIDE
+    assert answer.page == POSITION_IDLE
+    assert answer.speech.text.startswith(expected_prefix)
+    assert "дальше" not in answer.speech.text
+
+
+@pytest.mark.parametrize("utterance", ["какая моя позиция", "какая у меня позиция", "покажи мне позицию"])
 def test_a_possessive_without_a_named_piece_still_reads_the_board(utterance: str) -> None:
     answer = answer_position_query(utterance, chess.Board(), player=chess.WHITE)
 
     assert answer.query is PositionQuery.WHOLE_BOARD
+    assert answer.page == POSITION_NEXT_SIDE
+    assert answer.has_next
 
 
 def test_slow_repeat_spells_the_coordinate_and_leaves_the_board_untouched() -> None:

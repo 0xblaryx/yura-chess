@@ -1,11 +1,12 @@
 """Answer questions about the position without touching the game.
 
 Four questions are supported: what stands on a square, where a kind of piece
-stands, what one side has, and the whole board. The whole board is too long for
-one reply, so it is read two occupied ranks at a time and continued on
-«дальше». Empty ranks are skipped: a page spent announcing that nothing stands
-on it is a page the listener has to sit through, and a sparse position — which
-is what a puzzle usually is — then takes far fewer of them.
+stands, what one side has, and the whole board. Whole-board readings group
+pieces by side (the player's side first, or side-to-move when no player colour
+is known): sparse positions (up to 12 pieces) and explicit whole-board requests
+are read in one reply, while denser boards read one side per turn and continue
+on «дальше». Single-rank questions («что на седьмой горизонтали») still read
+that rank directly.
 
 The sub-question is read off the normaliser's signature rather than parsed
 again, so the piece, file and rank vocabulary has exactly one definition.
@@ -33,9 +34,12 @@ from yura_chess.presentation.russian import plural_form
 from yura_chess.voice.normalizer import normalize, strip_vocatives
 from yura_chess.voice.types import Normalized, TokenKind
 
-# Two ranks per group: short enough to hold in the ear, and 8 ranks divide evenly.
-RANKS_PER_PAGE = 2
-PAGE_COUNT = 8 // RANKS_PER_PAGE
+# Up to 12 total pieces (including kings) fit comfortably in a single spoken turn;
+# denser boards read one side first and offer «дальше» for the second side.
+SPARSE_PIECE_LIMIT = 12
+POSITION_IDLE = 0
+POSITION_NEXT_SIDE = 1
+POSITION_DONE = 2
 
 _PIECE_LETTERS: dict[str, int] = {
     "P": chess.PAWN,
@@ -62,8 +66,58 @@ _BLACK_WORD = re.compile(r"^черн")
 # «мне» and «меня» are excluded on purpose: «покажи мне позицию» asks for the board.
 _MY_WORDS = frozenset({"мой", "моя", "мое", "мои", "моего", "моей", "моему", "моих", "моим", "моими", "мою", "моем"})
 _YOUR_WORDS = frozenset(
-    {"твой", "твоя", "твое", "твои", "твоего", "твоей", "твоему", "твоих", "твоим", "твоими", "твою", "твоем"}
+    {
+        "твой",
+        "твоя",
+        "твое",
+        "твои",
+        "твоего",
+        "твоей",
+        "твоему",
+        "твоих",
+        "твоим",
+        "твоими",
+        "твою",
+        "твоем",
+        "ваш",
+        "ваша",
+        "ваше",
+        "ваши",
+        "вашего",
+        "вашей",
+        "вашему",
+        "ваших",
+        "вашим",
+        "вашими",
+        "вашу",
+        "вашем",
+    }
 )
+# Explicit opponent nouns outrank first-person possessives so «моего соперника» resolves to the opponent.
+_OPPONENT_NOUNS = frozenset(
+    {
+        "соперник",
+        "соперника",
+        "сопернику",
+        "соперником",
+        "сопернике",
+        "противник",
+        "противника",
+        "противнику",
+        "противником",
+        "противнике",
+        "юры",
+    }
+)
+_RELAY_PREFIX = re.compile(
+    r"^(?:(?:алиса|алис|юра|юрий|юр)\s+)*"
+    r"(?:(?:скажи|передай)\s+юр[еы]\s+(?:то что\s+)?|спроси\s+у\s+юры\s+|пусть\s+юра\s+)"
+)
+_MY_PHRASE = re.compile(r"\bу меня\b")
+_YOUR_PHRASE = re.compile(r"\bу (?:тебя|вас)\b")
+_FIGURE_NOUN = re.compile(r"\bфигур\w*")
+# «какая у меня позиция» / «покажи мою доску» asks for the whole board, not one side.
+_WHOLE_BOARD_NOUN = re.compile(r"\b(?:позици|доск|расстановк)\w*")
 _NEXT_PAGE = re.compile(r"\b(дальше|далее|дальнейш)")
 WHOLE_BOARD_REQUEST = re.compile(
     r"\b(?:всю|все|полн\w+)\s+(?:доск|позици|расстановк)\w*|"
@@ -300,7 +354,8 @@ CHECK = re.compile(
 )
 _CHECK = CHECK
 
-_CONTINUATION = " Скажите «дальше», чтобы продолжить."
+_SIDE_CONTINUATION = " Скажите «дальше», чтобы услышать фигуры {side}."
+_POSITION_DONE_CUE = "Вся позиция уже прочитана. Скажите «какая позиция», чтобы прослушать сначала."
 
 
 class PositionQuery(StrEnum):
@@ -418,12 +473,16 @@ def answer_position_query(
         return PositionAnswer(PositionQuery.PIECE_KIND, describe_piece_kind(board, piece_type, owner))
     if colour is not None:
         return PositionAnswer(PositionQuery.SIDE, describe_side(board, colour))
+    owned = _owned_colour(normalized, player)
+    if owned is not None and (_FIGURE_NOUN.search(normalized.text) or not _WHOLE_BOARD_NOUN.search(normalized.text)):
+        return PositionAnswer(PositionQuery.SIDE, describe_side(board, owned))
 
+    lead = player if player is not None else board.turn
     if _NEXT_PAGE.search(normalized.text):
-        return read_board(board, page + 1)
+        return read_board(board, page, first_side=lead)
     if WHOLE_BOARD_REQUEST.search(normalized.text):
-        return read_board(board, complete=True)
-    return read_board(board)
+        return read_board(board, POSITION_IDLE, complete=True, first_side=lead)
+    return read_board(board, POSITION_IDLE, first_side=lead)
 
 
 def _answer_opponent_move_and_turn(
@@ -580,39 +639,45 @@ def describe_side(board: chess.Board, colour: chess.Color) -> Speech:
     return Speech.of(f"У {COLOUR_GENITIVE[colour]}: {listing}.")
 
 
-def read_sides(board: chess.Board) -> Speech:
-    """Read a sparse position side by side, side-to-move first.
+def read_sides(board: chess.Board, *, first_side: chess.Color | None = None) -> Speech:
+    """Read a position side by side, `first_side` (or side-to-move) first.
 
     Grouping by colour instead of rank avoids repeated rank headers and colour
-    switches, which cuts spoken length nearly in half for voice-only puzzles.
+    switches, cutting spoken length roughly in half for voice-only play.
     """
-    first = describe_side(board, board.turn).text
-    second = describe_side(board, not board.turn).text
-    return Speech.of(f"{first} {second}")
+    if not board.occupied:
+        return Speech.of("На доске нет фигур.")
+    lead = first_side if first_side is not None else board.turn
+    sides = [describe_side(board, colour).text for colour in (lead, not lead) if board.occupied_co[colour]]
+    return Speech.of(" ".join(sides))
 
 
-def read_board(board: chess.Board, page: int = 0, *, complete: bool = False) -> PositionAnswer:
-    """Occupied ranks from the eighth down: one group, or every one of them at once.
+def read_board(
+    board: chess.Board,
+    page: int = POSITION_IDLE,
+    *,
+    complete: bool = False,
+    first_side: chess.Color | None = None,
+) -> PositionAnswer:
+    """Read the board side by side: one reply on sparse/complete requests, two turns on dense boards.
 
-    A complete reading fits Alice's 1024-character limit even on a full board, so
-    the asker who named the whole board is not made to page through it.
+    Cursor semantics stored in `PositionAnswer.page` (compatible with Alice's `0..3` field):
+    `0` idle / fresh, `1` first side read (awaiting «дальше» for the second side),
+    `2` (or legacy `3`) whole position already read.
     """
-    pages = _occupied_pages(board)
-    if not pages:
-        return PositionAnswer(PositionQuery.WHOLE_BOARD, Speech.of("На доске нет фигур."))
-    if complete:
-        text = " ".join(_rank_line(board, rank) for group in pages for rank in group)
-        return PositionAnswer(PositionQuery.WHOLE_BOARD, Speech.of(text), page=len(pages) - 1)
-    page = max(0, min(page, len(pages) - 1))
-    lines = [_rank_line(board, rank) for rank in pages[page]]
-    has_next = page + 1 < len(pages)
-    text = " ".join(lines) + (_CONTINUATION if has_next else "")
-    return PositionAnswer(PositionQuery.WHOLE_BOARD, Speech.of(text), page=page, has_next=has_next)
-
-
-def _occupied_pages(board: chess.Board) -> list[tuple[int, ...]]:
-    ranks = [rank for rank in range(8, 0, -1) if board.occupied & chess.BB_RANKS[rank - 1]]
-    return [tuple(ranks[start : start + RANKS_PER_PAGE]) for start in range(0, len(ranks), RANKS_PER_PAGE)]
+    if not board.occupied:
+        return PositionAnswer(PositionQuery.WHOLE_BOARD, Speech.of("На доске нет фигур."), page=POSITION_IDLE)
+    lead = first_side if first_side is not None else board.turn
+    other = not lead
+    occupied_sides = [colour for colour in (lead, other) if board.occupied_co[colour]]
+    if not complete and page >= POSITION_DONE:
+        return PositionAnswer(PositionQuery.WHOLE_BOARD, Speech.of(_POSITION_DONE_CUE), page=POSITION_DONE)
+    if complete or len(occupied_sides) == 1 or board.occupied.bit_count() <= SPARSE_PIECE_LIMIT:
+        return PositionAnswer(PositionQuery.WHOLE_BOARD, read_sides(board, first_side=lead), page=POSITION_DONE)
+    if page <= POSITION_IDLE:
+        text = describe_side(board, lead).text + _SIDE_CONTINUATION.format(side=COLOUR_GENITIVE[other])
+        return PositionAnswer(PositionQuery.WHOLE_BOARD, Speech.of(text), page=POSITION_NEXT_SIDE, has_next=True)
+    return PositionAnswer(PositionQuery.WHOLE_BOARD, describe_side(board, other), page=POSITION_DONE)
 
 
 def _rank_line(board: chess.Board, rank: int) -> str:
@@ -670,14 +735,22 @@ def _colour(normalized: Normalized) -> chess.Color | None:
 
 
 def _owned_colour(normalized: Normalized, player: chess.Color | None) -> chess.Color | None:
-    """Which side a possessive names, once the asker's own colour is known."""
+    """Which side a possessive or opponent noun names, once the asker's own colour is known."""
     if player is None:
         return None
-    for word in normalized.words:
+    text = _RELAY_PREFIX.sub("", normalized.text)
+    words = tuple(text.split())
+    if any(word in _OPPONENT_NOUNS for word in words):
+        return not player
+    for word in words:
         if word in _MY_WORDS:
             return player
         if word in _YOUR_WORDS:
             return not player
+    if _MY_PHRASE.search(text):
+        return player
+    if _YOUR_PHRASE.search(text):
+        return not player
     return None
 
 

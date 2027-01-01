@@ -891,7 +891,10 @@ _CONTROL_PATTERNS: tuple[tuple[CommandKind, re.Pattern[str]], ...] = (
         re.compile(
             r"кака(я|ю) позици|позици(я|ю)|расстановк|\bгде\b|что на|покажи (?:мне\s+)?(?:\w+\s+)?(?:доску|поле)\b|"
             rf"{_BOARD_SHOWN.pattern}|"
-            r"какие (?:у меня )?фигуры|сколько фигур|прочитай|"
+            r"какие (?:у меня |у тебя |у вас |у соперника |у противника |мои |твои |ваши )?фигуры|"
+            r"^(?:(?:покажи|скажи|назови|прочитай) )?(?:мои|твои|ваши|белые|черные) фигуры(?: пожалуйста)?$|"
+            r"^(?:(?:покажи|скажи|назови|прочитай) )?фигуры (?:соперника|противника|юры|белых|черных)(?: пожалуйста)?$|"
+            r"сколько фигур|прочитай|"
             rf"{WHOLE_BOARD_ONLY.pattern}|"
             # A rank only when one is named: «мат по последней горизонтали» is a
             # term, and «ходить по горизонтали» a rule, neither reads the board.
@@ -923,6 +926,10 @@ _CONTROL_PATTERNS: tuple[tuple[CommandKind, re.Pattern[str]], ...] = (
 )
 
 _RULES_FRAME = re.compile(r"\bкак (?:с?делать|играть|ходит|пойти)\b|\bможно ли\b|\bможет ли\b|\bчто такое\b")
+_POSITION_QUERY_REFUSED = re.compile(
+    r"\bне (?:говори|скажи|называй|показывай|читай|прочитай)\b|"
+    r"\bпод боем\b|\bатакован\w*\b|\bпод удар\w*\b|\bзащищен\w*\b"
+)
 _MOVE_QUESTION_FRAME = re.compile(r"\b(?:можно ли|может ли|могу ли|можем ли|что такое)\b")
 _INCOMPLETE_MOVE = re.compile(r"^(мой ход|я хожу|я буду ходить|сделать ход|сделай ход|хочу сделать ход)$")
 _MOVE_SEQUENCE = re.compile(r"\b(?:потом|затем|после этого)\b")
@@ -1596,6 +1603,10 @@ def _route_once(
                 # rank and «как сделать первый ход» a move number, but both ask
                 # a rule the board reader has no answer to.
                 return RoutedCommand(CommandKind.HELP, normalized, clarification=None)
+            if kind is CommandKind.POSITION_QUERY and _POSITION_QUERY_REFUSED.search(normalized.text):
+                # Negated or tactical figure questions («не говори какие у тебя фигуры»,
+                # «какие мои фигуры под боем») must not list the board or fall through to moves.
+                return RoutedCommand(CommandKind.UNKNOWN, normalized)
             if kind in _LEAVING_KINDS and _LEAVING_NEGATED.search(normalized.text):
                 continue
             if kind is CommandKind.EXIT_CONFIRM and _LEAVING_ASKED_AS_A_RULE.search(normalized.text):

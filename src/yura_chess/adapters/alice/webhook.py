@@ -545,6 +545,7 @@ def _conversation_state(payload: AliceRequest, salt: SecretStr | None = None) ->
     last_heard_raw = raw.get("last_heard")
     last_reply_raw = raw.get("last_reply")
     page = raw.get("position_page", 0)
+    position_scope_raw = raw.get("position_scope")
     stuck = raw.get("stuck_turns", 0)
     action_raw = raw.get("help")
     help_state = None
@@ -589,6 +590,11 @@ def _conversation_state(payload: AliceRequest, salt: SecretStr | None = None) ->
         clarification=clarification,
         pending_action=pending_action,
         position_page=page if isinstance(page, int) and 0 <= page <= 3 else 0,
+        position_scope=(
+            position_scope_raw[:64]
+            if isinstance(position_scope_raw, str) and position_scope_raw and isinstance(page, int) and 0 < page <= 3
+            else None
+        ),
         help=help_state,
         reviewing=raw.get("reviewing") is True,
         review_question=review_question,
@@ -646,6 +652,7 @@ def _session_state_update(
         clarification=clarification,
         pending_action=pending_action,
         position_page=max(0, min(state.position_page, 3)),
+        position_scope=(state.position_scope[:64] if state.position_page > 0 and state.position_scope else None),
         help=HelpSessionState(topic=state.help.topic, page=state.help.page) if state.help is not None else None,
         reviewing=state.reviewing,
         review_question=state.review_question,
@@ -685,6 +692,7 @@ def _within_state_limit(state: ConversationSessionState) -> ConversationSessionS
             "last_heard": None,
             "help": None,
             "position_page": 0,
+            "position_scope": None,
             "reviewing": False,
             "review_question": None,
             "review_game_id": None,

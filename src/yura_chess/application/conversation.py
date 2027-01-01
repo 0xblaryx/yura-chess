@@ -201,6 +201,7 @@ class ConversationState:
     clarification: PendingClarification | None = None
     pending_action: PendingAction | None = None
     position_page: int = 0
+    position_scope: str | None = None
     # Where the open help stopped reading; `None` while help is closed.
     help: HelpState | None = None
     # True while a review is being read, so «дальше» turns its page rather than
@@ -651,6 +652,23 @@ class ConversationService:
 
         board = game.board() if game is not None else None
         open_puzzle, expired = await self._puzzles.find_for_turn(owner_key)
+        active_position_scope = _position_scope(game, open_puzzle)
+        stale_position_page = (
+            expired
+            or state.position_page <= 0
+            or (state.position_scope is not None and state.position_scope != active_position_scope)
+            or (
+                state.position_scope is None
+                and (
+                    open_puzzle is not None
+                    or game is None
+                    or state.game_id != game.id
+                    or state.revision != game.revision
+                )
+            )
+        )
+        effective_position_page = 0 if stale_position_page else state.position_page
+        effective_position_scope = None if stale_position_page else state.position_scope
         puzzle_routing = open_puzzle is not None and not (
             state.pending_action is not None and state.pending_action.kind is CommandKind.CONTINUE
         )
@@ -703,6 +721,7 @@ class ConversationService:
             last_heard=next_heard or state.last_heard,
             clarification=None,
             position_page=0,
+            position_scope=None,
             help=None,
             reviewing=False,
             review_question=None,
@@ -776,10 +795,17 @@ class ConversationService:
                 speech = self._puzzles.present(open_puzzle, lead="Повторяю. ").speech
             else:
                 speech = Speech.of("Пока нечего повторять.")
-            return ConversationReply(speech, state)
+            reply_state = (
+                replace(state, position_page=effective_position_page, position_scope=effective_position_scope)
+                if stale_position_page and state.position_page > 0
+                else state
+            )
+            return ConversationReply(speech, reply_state)
         if routed.kind is CommandKind.REPEAT_SLOW:
             repeat_state = replace(
                 next_state,
+                position_page=effective_position_page,
+                position_scope=effective_position_scope,
                 reviewing=state.reviewing,
                 review_question=state.review_question,
                 review_game_id=state.review_game_id,
@@ -1175,6 +1201,8 @@ class ConversationService:
                 next_state,
                 preferences,
                 routed=routed if puzzle_routing else None,
+                position_page=effective_position_page,
+                position_scope=active_position_scope,
             )
             if solving is not None:
                 return await self._with_puzzle_card(owner_key, solving, preferences)
@@ -1373,11 +1401,15 @@ class ConversationService:
                 )
             if board is None or game is None:
                 return ConversationReply(Speech.of(_SCREEN_BIGGER_NO_GAME), next_state)
-            read = answer_position_query("какая позиция", board, 0)
+            read = answer_position_query("какая позиция", board, 0, player=game.player_color.to_chess())
             lead = _SCREEN_BIGGER_HIDDEN_ANSWER if not preferences.show_board else _SCREEN_BIGGER_ANSWER
             return ConversationReply(
                 Speech.of(f"{lead} {read.speech.text}"),
-                replace(self._with_game(next_state, game), position_page=read.page),
+                replace(
+                    self._with_game(next_state, game),
+                    position_page=read.page,
+                    position_scope=active_position_scope if read.page > 0 else None,
+                ),
                 card=self._game_card(game, board, preferences),
             )
 
@@ -1469,14 +1501,18 @@ class ConversationService:
             answer = answer_position_query(
                 query_text,
                 board,
-                state.position_page,
+                effective_position_page,
                 game.player_color.to_chess(),
                 finished=game.status is not GameStatus.ACTIVE,
                 engine_pending=_engine_to_move(game, board),
             )
             return ConversationReply(
                 answer.speech,
-                replace(self._with_game(next_state, game), position_page=answer.page),
+                replace(
+                    self._with_game(next_state, game),
+                    position_page=answer.page,
+                    position_scope=active_position_scope if answer.page > 0 else None,
+                ),
                 card=self._game_card(game, board, preferences),
             )
         if game.status is GameStatus.ACTIVE and _engine_to_move(game, board) and routed.normalized.has_move_tokens:
@@ -1637,6 +1673,8 @@ class ConversationService:
         preferences: PlayerPreferences,
         *,
         routed: RoutedCommand | None = None,
+        position_page: int = 0,
+        position_scope: str | None = None,
     ) -> ConversationReply | None:
         """Answer whatever the puzzle owns; `None` lets the game have the utterance."""
         board = open_puzzle.board()
@@ -1708,19 +1746,30 @@ class ConversationService:
             answer = answer_position_query(
                 routed.addressed or routed.normalized.text,
                 board,
-                prior.position_page,
+                position_page,
                 board.turn,
                 opponent_name=None,
             )
-            return ConversationReply(answer.speech, replace(state, position_page=answer.page))
+            return ConversationReply(
+                answer.speech,
+                replace(
+                    state,
+                    position_page=answer.page,
+                    position_scope=position_scope if answer.page > 0 else None,
+                ),
+            )
         if routed.kind is CommandKind.SCREEN and routed.screen is not None:
             if routed.screen.wish is ScreenWish.TAP:
                 return ConversationReply(Speech.of(_SCREEN_TAP_ANSWER), state)
-            read = answer_position_query("какая позиция", board, 0)
+            read = answer_position_query("какая позиция", board, 0, player=board.turn)
             lead = _SCREEN_BIGGER_HIDDEN_ANSWER if not preferences.show_board else _SCREEN_BIGGER_ANSWER
             return ConversationReply(
                 Speech.of(f"{lead} {read.speech.text}"),
-                replace(state, position_page=read.page),
+                replace(
+                    state,
+                    position_page=read.page,
+                    position_scope=position_scope if read.page > 0 else None,
+                ),
             )
         if routed.kind is CommandKind.UNKNOWN:
             return ConversationReply(
@@ -2426,6 +2475,14 @@ def _hint(preferences: PlayerPreferences, text: str) -> str:
 
 def _engine_to_move(game: GameState, board: chess.Board) -> bool:
     return game.pending_engine_turn is not None or board.turn != game.player_color.to_chess()
+
+
+def _position_scope(game: GameState | None, open_puzzle: OpenPuzzle | None) -> str | None:
+    if open_puzzle is not None:
+        return f"p:{open_puzzle.attempt.puzzle_id}:{open_puzzle.attempt.node}"
+    if game is not None:
+        return f"g:{game.id}:{game.revision}"
+    return None
 
 
 def _is_first_turn(game: GameState, board: chess.Board, open_puzzle: OpenPuzzle | None) -> bool:

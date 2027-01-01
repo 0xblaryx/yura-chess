@@ -1920,7 +1920,7 @@ async def test_help_uses_short_sentences_for_tts_intonation(
     [
         ("справка про правила", HelpTopic.RULES, "поставить мат королю соперника"),
         ("справка по ходам", HelpTopic.MOVES, "«пешка е два е четыре»"),
-        ("справка по позиции", HelpTopic.POSITION, "две горизонтали"),
+        ("справка по позиции", HelpTopic.POSITION, "по сторонам"),
         ("справка про факты", HelpTopic.FACTS, "за кого я играю"),
         ("справка про партию", HelpTopic.GAME, "уровень десять"),
         ("справка про настройки", HelpTopic.SETTINGS, "говори кратко"),
@@ -2439,14 +2439,20 @@ async def test_the_board_reading_continues_page_by_page_after_a_visibility_reque
     offline_settings: Settings,
 ) -> None:
     conversation = subject(session_factory, offline_settings)
-    started = await conversation.handle(OWNER, "новая игра", context(1))
+    started = await conversation.handle(OWNER, "новая игра черными", context(1))
 
     first = await conversation.handle(OWNER, "увеличь вижу плохо", context(2), started.state)
-    second = await conversation.handle(OWNER, "дальше", context(3), first.state)
+    slow = await conversation.handle(OWNER, "повтори медленно", context(3), first.state)
+    second = await conversation.handle(OWNER, "дальше", context(4), slow.state)
+    extra = await conversation.handle(OWNER, "дальше", context(5), second.state)
 
-    assert first.state.position_page == 0
-    assert second.state.position_page == 1
-    assert second.speech.text != first.speech.text
+    assert first.state.position_page == 1
+    assert "У черных:" in first.speech.text
+    assert slow.state.position_page == 1
+    assert second.state.position_page == 2
+    assert second.speech.text.startswith("У белых:")
+    assert extra.state.position_page == 2
+    assert "уже прочитана" in extra.speech.text
 
 
 async def test_a_possessive_is_answered_for_the_colour_the_player_chose(
@@ -2475,9 +2481,71 @@ async def test_a_whole_board_request_is_read_in_one_reply_and_restarts_the_pages
     again = await conversation.handle(OWNER, "какая позиция", context(4), complete.state)
 
     assert "дальше" not in complete.speech.text
-    assert "Восьмая горизонталь" in complete.speech.text and "Первая горизонталь" in complete.speech.text
-    assert again.state.position_page == 0
-    assert "Восьмая горизонталь" in again.speech.text
+    assert "У белых:" in complete.speech.text and "У черных:" in complete.speech.text
+    assert complete.state.position_page == 2
+    assert again.state.position_page == 1
+    assert again.speech.text.startswith("У белых:")
+
+
+async def test_stale_position_page_resets_when_game_revision_advances(
+    session_factory: sessionmaker[Session],
+    offline_settings: Settings,
+) -> None:
+    conversation = subject(session_factory, offline_settings)
+    started = await conversation.handle(OWNER, "новая игра", context(1))
+    pending = await conversation.handle(OWNER, "какая позиция", context(2), started.state)
+    done = await conversation.handle(OWNER, "всю доску", context(3), started.state)
+    assert pending.state.position_page == 1
+    assert done.state.position_page == 2
+
+    # Another session plays a move, advancing game revision past pending/done's state.revision.
+    moved = await conversation.handle(OWNER, "пешка е два е четыре", context(4), started.state)
+    assert moved.state.revision != pending.state.revision
+
+    # Stale done cursor must restart from the first side of the new board, not claim already read.
+    after_done = await conversation.handle(OWNER, "дальше", context(5), done.state)
+    assert after_done.state.revision == moved.state.revision
+    assert after_done.state.position_page == 1
+    assert after_done.speech.text.startswith("У белых:")
+    assert "e4" in after_done.speech.text
+    assert "уже прочитана" not in after_done.speech.text
+
+    # Stale pending cursor must also invalidate on REPEAT_SLOW before refreshing revision.
+    slow = await conversation.handle(OWNER, "повтори медленно", context(6), pending.state)
+    assert slow.state.revision == moved.state.revision
+    assert slow.state.position_page == 0
+    after_slow = await conversation.handle(OWNER, "дальше", context(7), slow.state)
+    assert after_slow.state.position_page == 1
+    assert after_slow.speech.text.startswith("У белых:")
+    assert "e4" in after_slow.speech.text
+
+
+async def test_position_page_resets_across_game_and_puzzle_source_transitions(
+    session_factory: sessionmaker[Session],
+    offline_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    day = date(2026, 12, 23)
+    monkeypatch.setattr(puzzle_service, "_moscow_day", lambda: day)
+    conversation = subject(session_factory, offline_settings)
+    started = await conversation.handle(OWNER, "новая игра", context(1))
+    done_game = await conversation.handle(OWNER, "всю доску", context(2), started.state)
+    assert done_game.state.position_page == 2
+
+    # Parallel session opens daily puzzle; stale game page=2 must not claim puzzle is already read.
+    opened_puzzle = await conversation.handle(OWNER, "задача дня", context(3), started.state)
+    puzzle_read = await conversation.handle(OWNER, "дальше", context(4), done_game.state)
+    assert "уже прочитана" not in puzzle_read.speech.text
+    assert "У " in puzzle_read.speech.text
+
+    # Puzzle page=2 expires at Moscow midnight; «дальше» must read the unchanged game, not claim done.
+    puzzle_done = await conversation.handle(OWNER, "какая позиция", context(5), opened_puzzle.state)
+    assert puzzle_done.state.position_page == 2
+    day += timedelta(days=1)
+    after_expiry = await conversation.handle(OWNER, "дальше", context(6), puzzle_done.state)
+    assert "уже прочитана" not in after_expiry.speech.text
+    assert after_expiry.speech.text.startswith("У белых:")
+    assert after_expiry.state.position_page == 1
 
 
 async def test_a_visibility_request_answers_a_waiting_confirmation_with_the_board(
@@ -2611,8 +2679,9 @@ async def test_next_page_still_reads_the_board_when_help_is_closed(
     more = await conversation.handle(OWNER, "дальше", context(3), read.state)
 
     assert read.state.help is None
-    assert more.state.position_page == 1
-    assert "горизонталь" in more.speech.text
+    assert read.state.position_page == 1
+    assert more.state.position_page == 2
+    assert more.speech.text.startswith("У черных:")
 
 
 async def test_a_section_named_alone_after_the_menu_opens_that_section(
@@ -2651,7 +2720,7 @@ async def test_a_board_question_during_help_still_reads_the_board(
     reply = await conversation.handle(OWNER, "какая позиция", context(3), menu.state)
 
     assert reply.state.help is None
-    assert "горизонталь" in reply.speech.text
+    assert reply.speech.text.startswith("У белых:")
 
 
 async def test_help_after_a_finished_game_still_returns_the_instruction(

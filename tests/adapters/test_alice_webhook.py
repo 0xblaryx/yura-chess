@@ -724,6 +724,82 @@ async def test_long_practice_puzzle_repeat_survives_alice_session_state(
     assert "Пока нечего повторять" not in fallback["response"]["text"]
 
 
+async def test_side_by_side_game_position_and_hidden_screen_keep_last_reply_within_state_limit(
+    session_factory: sessionmaker[Session],
+) -> None:
+    async with build_client(session_factory) as client:
+        started = (await client.post("/alice/webhook", json=alice_request(1, new=True))).json()
+        user_state = started["user_state_update"]
+        hidden = (
+            await client.post(
+                "/alice/webhook",
+                json=alice_request(
+                    2,
+                    command="скрой доску",
+                    state=user_state,
+                    session_state=started["session_state"],
+                ),
+            )
+        ).json()
+        screen = (
+            await client.post(
+                "/alice/webhook",
+                json=alice_request(
+                    3,
+                    command="плохо вижу доску",
+                    state=user_state,
+                    session_state=hidden["session_state"],
+                ),
+            )
+        ).json()
+        second = (
+            await client.post(
+                "/alice/webhook",
+                json=alice_request(
+                    4,
+                    command="дальше",
+                    state=user_state,
+                    session_state=screen["session_state"],
+                ),
+            )
+        ).json()
+        whole = (
+            await client.post(
+                "/alice/webhook",
+                json=alice_request(
+                    5,
+                    command="расположение всех фигур",
+                    state=user_state,
+                    session_state=second["session_state"],
+                ),
+            )
+        ).json()
+        repeated = (
+            await client.post(
+                "/alice/webhook",
+                json=alice_request(
+                    6,
+                    command="повтори",
+                    state=user_state,
+                    session_state=whole["session_state"],
+                ),
+            )
+        ).json()
+
+    for body in (screen, second, whole):
+        assert body["session_state"].get("last_reply")
+        assert len(json.dumps(body["session_state"], ensure_ascii=False).encode("utf-8")) <= STATE_LIMIT_BYTES
+    assert screen["session_state"]["position_page"] == 1
+    assert screen["response"]["text"].startswith("Доска на экране сейчас скрыта.")
+    assert "У белых:" in screen["response"]["text"]
+    assert second["session_state"]["position_page"] == 2
+    assert second["response"]["text"].startswith("У черных:")
+    assert whole["session_state"]["position_page"] == 2
+    assert "У белых:" in whole["response"]["text"] and "У черных:" in whole["response"]["text"]
+    assert repeated["response"]["text"] == whole["response"]["text"]
+    assert repeated["response"]["tts"] == whole["response"]["tts"]
+
+
 async def test_the_help_menu_and_the_full_catalogue_survive_alice_session_state(
     session_factory: sessionmaker[Session],
     database_engine: Engine,
@@ -2183,8 +2259,8 @@ async def test_screen_cards_carry_no_information_absent_from_speech(
                 assert "e2 e4" in spoken["response"]["text"]
                 assert f"{state.moves[-1][:2]} {state.moves[-1][2:4]}" in spoken["response"]["text"]
             else:
-                assert "Восьмая горизонталь" in spoken["response"]["text"]
-                assert "ладья a8" in spoken["response"]["text"]
+                assert "У белых:" in spoken["response"]["text"]
+                assert "ладьи a1, h1" in spoken["response"]["text"]
             return
 
         if card_kind in {"pgn_short", "pgn_long"}:

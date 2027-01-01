@@ -180,6 +180,7 @@ class ConversationSessionState(_AliceModel):
     clarification: ClarificationState | None = None
     pending_action: PendingActionState | None = None
     position_page: int = Field(default=0, ge=0, le=3)
+    position_scope: str | None = Field(default=None, max_length=64)
     help: HelpSessionState | None = None
     # True while a review is being dictated, so «дальше» turns its page. Which
     # review, and how far it has come, stays server-side.
