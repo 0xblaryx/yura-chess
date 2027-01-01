@@ -331,6 +331,7 @@ def test_explicit_standing_asks_for_rank(phrase: str) -> None:
         "Сколько у меня решённых задач?",
         "Сколько задач решено?",
         "Сколько головоломок я решила?",
+        "Алиса сколько я задач решил",
     ],
 )
 def test_solved_count_is_distinct_from_solution_history(phrase: str) -> None:

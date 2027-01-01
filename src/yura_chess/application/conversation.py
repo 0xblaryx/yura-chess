@@ -32,6 +32,7 @@ from yura_chess.application.command_router import (
     TrainingRequest,
     confirmation_answer,
     contains_multiple_moves,
+    parse_color_choice,
     parse_level_value,
     route,
 )
@@ -647,14 +648,18 @@ class ConversationService:
                 )
 
         board = game.board() if game is not None else None
+        open_puzzle, expired = await self._puzzles.find_for_turn(owner_key)
+        puzzle_routing = open_puzzle is not None and not (
+            state.pending_action is not None and state.pending_action.kind is CommandKind.CONTINUE
+        )
+        route_board = open_puzzle.board() if puzzle_routing and open_puzzle is not None else board
         routed = route(
             utterance,
-            board,
+            route_board,
             pending=state.clarification,
             last_heard=state.last_heard,
             confidence_threshold=self._settings.voice_move_confidence_threshold,
         )
-        open_puzzle, expired = await self._puzzles.find_for_turn(owner_key)
         mode = _help_mode(game, open_puzzle is not None)
         help_navigation = (
             help_speech.navigate(utterance, state.help, mode) or help_speech.bare_topic(utterance, mode)
@@ -682,7 +687,7 @@ class ConversationService:
             if in_puzzle_solution or explicit_puzzle_yes
             else routed.kind
         )
-        await self._record(owner_key, routed, board, request, state.pending_action, interpreted_kind)
+        await self._record(owner_key, routed, route_board, request, state.pending_action, interpreted_kind)
 
         if routed.kind is CommandKind.FEEDBACK:
             return ConversationReply(REVIEW_INSTRUCTIONS, state, review_requested=True)
@@ -708,6 +713,7 @@ class ConversationService:
                 CommandKind.MOVE,
                 CommandKind.ILLEGAL_MOVE,
                 CommandKind.CLARIFY,
+                CommandKind.CANCEL_CLARIFY,
                 CommandKind.REPEAT_REPLY,
                 CommandKind.REPEAT_SLOW,
                 CommandKind.DONT_KNOW,
@@ -849,10 +855,11 @@ class ConversationService:
             and pending_confirmation is None
         ):
             # Explicit «новая игра» answers the resume prompt directly; a generic
-            # START phrase («давай еще в шахматы») must confirm before resigning
-            # an unfinished game that already has player moves.
+            # START phrase or inferred colour+level NEW_GAME must confirm before
+            # resigning an unfinished game that already has player moves.
+            inferred_new_game = routed.kind is CommandKind.NEW_GAME and routed.rematch is not None
             if (
-                routed.kind is CommandKind.START
+                (routed.kind is CommandKind.START or inferred_new_game)
                 and game is not None
                 and game.status is GameStatus.ACTIVE
                 and game.last_player_move_at is not None
@@ -872,6 +879,7 @@ class ConversationService:
                 preferences,
             )
 
+        continue_claimed_move = False
         if (
             pending_action is not None
             and pending_action.kind is CommandKind.CONTINUE
@@ -879,6 +887,7 @@ class ConversationService:
         ):
             next_state = replace(next_state, pending_action=None)
             pending_action = None
+            continue_claimed_move = True
 
         pending_overrides = {
             CommandKind.PREFERENCE,
@@ -942,7 +951,13 @@ class ConversationService:
             or (
                 pending_action.kind is CommandKind.PUZZLE
                 and pending_action.puzzle_action is None
-                and routed.return_to_game
+                and (
+                    routed.return_to_game
+                    or (
+                        open_puzzle is not None
+                        and routed.kind in {CommandKind.MOVE, CommandKind.ILLEGAL_MOVE, CommandKind.CLARIFY}
+                    )
+                )
             )
         ):
             next_state = replace(next_state, pending_action=None)
@@ -1069,6 +1084,7 @@ class ConversationService:
                 and game.status is GameStatus.ACTIVE
                 and game.last_player_move_at is not None
                 and open_puzzle is None
+                and not expired
                 and state.help is None
             )
             if takes_back and game is not None:
@@ -1139,9 +1155,16 @@ class ConversationService:
         # An open puzzle owns moves and hints: they are judged against its own
         # position, so they must not reach the game's move resolution at all.
         left_puzzle = False
-        if open_puzzle is not None:
+        if open_puzzle is not None and not continue_claimed_move:
             solving = await self._puzzle_reply(
-                owner_key, open_puzzle, utterance, request, state, next_state, preferences
+                owner_key,
+                open_puzzle,
+                utterance,
+                request,
+                state,
+                next_state,
+                preferences,
+                routed=routed if puzzle_routing else None,
             )
             if solving is not None:
                 return await self._with_puzzle_card(owner_key, solving, preferences)
@@ -1602,15 +1625,18 @@ class ConversationService:
         prior: ConversationState,
         state: ConversationState,
         preferences: PlayerPreferences,
+        *,
+        routed: RoutedCommand | None = None,
     ) -> ConversationReply | None:
         """Answer whatever the puzzle owns; `None` lets the game have the utterance."""
         board = open_puzzle.board()
-        routed = route(
-            utterance,
-            board,
-            pending=prior.clarification,
-            confidence_threshold=self._settings.voice_move_confidence_threshold,
-        )
+        if routed is None:
+            routed = route(
+                utterance,
+                board,
+                pending=prior.clarification,
+                confidence_threshold=self._settings.voice_move_confidence_threshold,
+            )
         if routed.kind is CommandKind.CONTINUE:
             # Handled atomically by _continue_active_game so no-game exits claim replay before closing.
             return None
@@ -1801,7 +1827,11 @@ class ConversationService:
         # The normaliser's text, not the raw one: «чёрными» only spells «черн» once
         # the ё is folded, and a missed colour silently starts the wrong game.
         spoken = normalize(utterance).text
-        player_color = PlayerColor.BLACK if _BLACK.search(spoken) else PlayerColor.WHITE
+        chosen_color = parse_color_choice(spoken)
+        if chosen_color is not None and chosen_color.color in {RematchColor.WHITE, RematchColor.BLACK}:
+            player_color = PlayerColor.BLACK if chosen_color.color is RematchColor.BLACK else PlayerColor.WHITE
+        else:
+            player_color = PlayerColor.BLACK if _BLACK.search(spoken) else PlayerColor.WHITE
         named_level = parse_level_value(spoken)
         result = await self._games.start_game(
             owner_key,

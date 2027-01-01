@@ -489,8 +489,10 @@ _CONVERSATION_PATTERNS: tuple[tuple[CommandKind, re.Pattern[str]], ...] = (
     (
         CommandKind.REPEAT_REPLY,
         re.compile(
-            r"^(?:пожалуйста )?(?:повтори(?:те)?(?: еще раз)?|еще раз(?: (?:повтори(?:те)?|скажи(?:те)?))?|"
-            r"скажи(?:те)? еще раз|(?:можно|можешь) повторить(?: еще раз)?|можно еще раз)"
+            r"^(?:пожалуйста )?(?:повтори(?:те)?(?: еще раз(?:ок)?)?|"
+            r"еще раз(?:ок)?(?: (?:повтори(?:те)?|скажи(?:те)?))?|"
+            r"скажи(?:те)? еще раз(?:ок)?|что еще раз(?:ок)?|"
+            r"(?:можно|можешь) повторить(?: еще раз(?:ок)?)?|можно еще раз(?:ок)?)"
             r"(?: громче| что (?:ты )?сказал[аи]?| не понял[аи]?)?(?: пожалуйста)?$"
         ),
     ),
@@ -513,7 +515,7 @@ _CONVERSATION_PATTERNS: tuple[tuple[CommandKind, re.Pattern[str]], ...] = (
     (CommandKind.NAVIGATE_BACK, re.compile(r"^(?:вернись|назад)$")),
     (
         CommandKind.CANCEL_CLARIFY,
-        re.compile(r"^(?:отмена|я передумал[а]?|я не это имел[а]? в виду|не это)$"),
+        re.compile(r"^(?:отмена|отмени(?:те|ть)?|я передумал[а]?|я не это имел[а]? в виду|не это)$"),
     ),
     (CommandKind.WHY, re.compile(r"^почему$")),
     (CommandKind.DONT_KNOW, re.compile(r"^(?:не знаю|не помню)$")),
@@ -528,19 +530,28 @@ _COLOR_FILLER = (
 )
 # The request has to end at the colour: «можно белыми сделать рокировку» and
 # «можно черными брать на проходе» ask what that side may do, not to play it.
-_COLOR_TAIL = r"(?:\s+(?:фигурами|фигуры|цветом|эту|эта|партию|партия|игру|сейчас|теперь|пожалуйста))*\s*$"
+_COLOR_TAIL = (
+    r"(?:\s+(?:фигурами|фигуры|цветом|эту|эта|партию|партия|игру|сейчас|теперь|пожалуйста))*"
+    r"(?:\s+(?:на\s+)?(?:(?:уровн\w*|уровен\w*|сложност\w*)\s+(?:сложности\s+|игры\s+)?(?:номер\s+)?(?:на\s+)?(?:\d{1,3}|[а-я]+)|"
+    r"(?:\d{1,3}|[а-я]+)\s+(?:уровн\w*|уровен\w*|сложност\w*)))?"
+    r"(?:\s+пожалуйста)*\s*$"
+)
 _COLOR_CHOICE = re.compile(
     rf"\b{_COLOR_VERB}\b{_COLOR_FILLER}\s+(?P<color>бел|черн)(?:ыми|ых)\b{_COLOR_TAIL}"
     rf"|\b(?P<second>бел|черн)ыми\b{_COLOR_FILLER}\s+(?:игра|сыгра)\w*{_COLOR_TAIL}"
 )
-# «как лучше играть белыми» asks for advice on a side already being played.
-_COLOR_ADVICE = re.compile(r"^как\b|\bкак (?:лучше|правильно)\b")
+# «как лучше играть белыми» and «почему я играю черными» ask a question rather than choose a side.
+_COLOR_ADVICE = re.compile(
+    r"^(?:как|почему|зачем|отчего|разве|неужели|когда)\b|\b(?:как (?:лучше|правильно)|почему|зачем|отчего)\b"
+)
 _COLOR_ALTERNATIVE = re.compile(r"\b(?:бел|черн)\w*\s+(?:или|либо)\s+(?:бел|черн)")
 # «ты будешь играть черными» hands the colour to the engine, so reading it as the
 # player's would deal the opposite of what was asked. The names are deliberately
 # not here: «юра, давай белыми» addresses the skill, it does not deal it a colour.
 _COLOR_FOR_ENGINE = re.compile(r"\b(?:ты|тебе|тобой|тво(?:й|я|им))\b|\bчтобы\s+(?:юр\w*|алис\w*)\b")
-_COLOR_REFUSAL = re.compile(r"\bне\s+(?:буду|будем|хочу|хотел\w*|игра\w*|сыгра\w*|давай\w*)")
+_COLOR_REFUSAL = re.compile(
+    r"\bне\s+(?:буду|будем|хочу|хотел\w*|могу|можем|умею|умеем|получается|люблю|нравится|игра\w*|сыгра\w*|давай\w*)"
+)
 # After a refusal only a fresh request re-opens the choice: «не хочу белыми давай
 # черными» asks for black, while «не буду играть черными» asks for nothing.
 _COLOR_RETRY = re.compile(
@@ -711,10 +722,10 @@ _SCREEN_WANTS_TO_TAP = re.compile(
 _SCREEN_REQUEST = re.compile(f"{_SCREEN_CANNOT_SEE.pattern}|{_SCREEN_WANTS_TO_TAP.pattern}")
 _BOARD_SHOWING_VERB = r"(?:покажи|отобрази|открой|открывай|выв[ео]ди|опиши|описать|озвучь|увидеть|видеть)(?:те)?"
 _BOARD_SHOWN = re.compile(
-    rf"\b{_BOARD_SHOWING_VERB}(?:\s+\w+){{0,3}}\s+доск[уи]\b|"
-    rf"\bдоск[уи](?:\s+\w+){{0,3}}\s+{_BOARD_SHOWING_VERB}\b|"
+    rf"\b{_BOARD_SHOWING_VERB}(?:\s+\w+){{0,3}}\s+(?:доск[уи]|шахматн\w+\s+стол)\b|"
+    rf"\b(?:доск[уи]|шахматн\w+\s+стол)(?:\s+\w+){{0,3}}\s+{_BOARD_SHOWING_VERB}\b|"
     r"^(?:давай|дай)\s+(?:шахматную\s+)?доску$|"
-    r"не\s+отобража\w+\s+(?:\w+\s+)?доск|положени\w+\s+фигур"
+    r"не\s+отобража\w+\s+(?:\w+\s+)?доск|(?:рас)?положени\w+\s+(?:всех\s+)?фигур"
 )
 
 
@@ -744,6 +755,7 @@ _CONTROL_PATTERNS: tuple[tuple[CommandKind, re.Pattern[str]], ...] = (
         CommandKind.NEW_GAME,
         re.compile(
             r"нов(ая|ую) (игра|игру|партия|партию)|начн?ем заново|сначала|заново|"
+            r"^(?:(?:давай(?:те)?|хочу|можно|надо|нужно) )?(?:начать|начнем|начни) новую(?: пожалуйста)?$|"
             r"(?:хочу |буду )?(?:сыграть|играть) за (бел|черн)|"
             r"можно (?:мне )?за (бел|черн)"
         ),
@@ -756,6 +768,7 @@ _CONTROL_PATTERNS: tuple[tuple[CommandKind, re.Pattern[str]], ...] = (
             # An adjective may sit between: «заканчиваем шахматную партию». A
             # negation cancels it outright, and is checked by _END_GAME_NEGATED.
             rf"\b{_END_GAME_REQUEST}\b(?: [а-я]+)? (?:игру|партию)\b|"
+            r"^(?:отмен(?:и|ите|ить)) (?:эту )?(?:партию|игру)(?: пожалуйста)?$|"
             r"^(?:алиса |алис |юра )?стоп (?:игра|игру|партия|партию)$|"
             r"^(?:алиса |алис )?(?:давай )?закончим этот тур$|"
             # Only the whole utterance: «конец игры это мат или пат» names the term.
@@ -773,6 +786,9 @@ _CONTROL_PATTERNS: tuple[tuple[CommandKind, re.Pattern[str]], ...] = (
             # Anchored noun form: «как работает отмена хода» and «отмена партии чей ход» must never undo.
             r"^(?:(?:а |ну )?отмена (?:(?:последн\w*|предыдущ\w*|полн\w*|\d+|одного|двух|трех) )?"
             r"(?:полн\w* )?ход(?:а|ов)?(?: пожалуйста)?)$|"
+            # ASR confusion («ход» → «вход»): anchored so unrelated phrases never undo.
+            r"^(?:(?:а |ну |давай |можно )?(?:отмен(?:и|ите|ить)|отмена) "
+            r"(?:(?:последн\w*|предыдущ\w*|мой) )?вход(?:а|ов)?(?: пожалуйста)?)$|"
             # What ASR makes of «вернуть ход». Kept to the whole utterance: the
             # filler above would let «поверни доску чей ход» undo a move.
             r"^(?:по|вы)верн(?:и|уть) ход\w*$|"
@@ -782,7 +798,7 @@ _CONTROL_PATTERNS: tuple[tuple[CommandKind, re.Pattern[str]], ...] = (
     (
         CommandKind.START,
         re.compile(
-            r"начать игру|начн?ем игру|^давай (?:по)?играем(?: в (?:шахматы|другую партию))?$|"
+            r"начать (?:игру|партию)|начн?ем (?:игру|партию)|^давай (?:по)?играем(?: в (?:шахматы|другую партию))?$|"
             r"^давай играть(?: в (?:шахматы|[а-я0-9]+ уровень))?$|"
             r"^давай сыграем(?: в (?:шахматы|другую игру))?$|^хочу играть$|старт|"
             r"^(?:играть в шахматы|можно (?:мне )?поиграть в шахматы с тобой)$|"
@@ -810,7 +826,8 @@ _CONTROL_PATTERNS: tuple[tuple[CommandKind, re.Pattern[str]], ...] = (
             # A noun, never an adjective: «выключи шахматного тренера» is a trainer command.
             r"(?:выключ|отключ|выруб|убер)\w*(?:\s+\w+){0,3}\s+"
             r"(?:навык\w*|шахмат[ыуе]\b|шахматами\b|юр[уеы]\b|себя\b|меня\b|"
-            r"эт\w+ игру|эт\w+ программу|эт\w+ режим|шахматн\w+ программу|программу для шахмат)|"
+            r"эт\w+ игру|эт\w+ программу|(?:эт\w+\s+)?режим(?:\s+(?:шахмат|игры))?$|"
+            r"шахматн\w+ программу|программу для шахмат)|"
             r"(?:убрать шахмат|шахмат\w* убрать)|"
             # The object is required: «как выйти из шаха» asks a rule, not to leave.
             r"как\s+(?:тебя|это|отсюда)\s+(?:выключить|отключить|выйти)|"
@@ -830,7 +847,9 @@ _CONTROL_PATTERNS: tuple[tuple[CommandKind, re.Pattern[str]], ...] = (
             r"^(?:алиса |алис )?стоп пожалуйста$|ты меня достал\w*|"
             # A refusal that names a colour is choosing sides, not leaving.
             r"(?:закончить|закрой|останови) (навык|шахматы)|"
-            r"не хочу (больше )?играть(?!\s+(?:бел|черн))|хватит играть|"
+            r"не хочу (?:(?:больше|сейчас|уже|пока) )?играть(?!\s+(?:бел|черн))|хватит играть|"
+            r"^(?:(?:алиса |алис |юра |нет |ну |ладно |все |хватит |давай |давайте |мы )*"
+            r"(?:законч(?:им|ить|у)|заканчива(?:ем|й|йте|ть)) играть(?: на сегодня| пожалуйста)?)$|"
             r"закончим на сегодня"
         ),
     ),
@@ -962,9 +981,10 @@ _END_GAME_DEFINITION = re.compile(r"\bчто (?:значит|такое)\b")
 # «не выключай шахматы» keeps the session, and so does «не говори до свидания».
 # Read off the whole utterance: a refusal anywhere in it outranks the request.
 _LEAVING_NEGATED = re.compile(
-    r"\bне\s+(?:\w+\s+){0,3}(?:выключ|отключ|выруб|убир|убер|закрыв|закрой|законч|заверш|говор|прибав|убав|мен[яю]|выйд|выйти|выход|надоел|постопить|прекрати)\w*"
+    r"\bне\s+(?:\w+\s+){0,3}(?:выключ|отключ|выруб|убир|убер|закрыв|закрой|законч|заканчива|заверш|говор|прибав|убав|мен[яю]|выйд|выйти|выход|надоел|постопить|прекрати)\w*"
 )
-_START_NEGATED = re.compile(r"\bне\s+(?:\w+\s+){0,3}(?:игра|сыгра|поигра|начина)\w*")
+_START_NEGATED = re.compile(r"\bне\s+(?:\w+\s+){0,3}(?:игра|сыгра|поигра|нач(?:ина|а|н))\w*")
+_START_QUESTION = re.compile(r"^(?:а |ну )?(?:как|когда|почему|зачем)\b")
 _SURRENDER_SPOKEN = re.compile(_SURRENDER)
 # Only a wish stands between the refusal and the word it refuses: «я не проиграл, но сдаюсь» resigns.
 _SURRENDER_REFUSED = re.compile(r"\bне\s+(?:(?:хочу|хочется|хотел\w*|надо|нужн\w*|буд(?:у|ем))\s+)?$")
@@ -1301,7 +1321,8 @@ _PUZZLE_PATTERNS: tuple[tuple[PuzzleQuestion, re.Pattern[str]], ...] = (
         PuzzleQuestion.SOLVED_COUNT,
         re.compile(
             r"^(?:скажи )?сколько (?:всего )?(?:(?:задач|головоломок) (?:(?:я )?(?:уже )?решила?|решено)|"
-            r"я (?:уже )?решила? (?:задач|головоломок)|(?:у меня (?:всего )?)?решенных задач)$"
+            r"я (?:уже )?(?:решила? (?:задач|головоломок)|(?:задач|головоломок) решила?)|"
+            r"(?:у меня (?:всего )?)?решенных задач)$"
         ),
     ),
     (
@@ -1326,9 +1347,9 @@ _PUZZLE_PATTERNS: tuple[tuple[PuzzleQuestion, re.Pattern[str]], ...] = (
             # Only «задачу» takes the infinitive: «повторить позицию» reads the board.
             r"(повтори|напомни)( мне)? (сегодняшнюю )?(задачу|задани\w+|позицию|условие)|"
             r"(повторить|напомнить)( мне)? (задачу|задани\w+)|"
-            r"еще раз (задачу|задани\w+|позицию|условие)|"
+            r"еще раз (задач[ау]|задани\w+|позицию|условие)|"
             # Bare, so anchored: «какая задача, почему ты так сходил» asks the trainer.
-            r"какая сейчас задача|что за задача сейчас|^какая задача$|^что за задача$|"
+            r"какая сейчас задача|что за задача сейчас|^какая задача$|^что за задача$|^(?:а )?в чем задача$|"
             r"какие задачи сейчас открыты"
         ),
     ),
@@ -1426,7 +1447,7 @@ _AFFIRM_EXPLICIT = re.compile(r"^(?:да(?: да){0,2}|ага|верно|точ�
 _AFFIRM_FRIENDLY = re.compile(r"^(?:угу|конечно|давай|да давай|да конечно)$")
 _AFFIRM_CONTINUE = re.compile(r"^(?:поехали|погнали|начали|начинаем|продолжать|продолжи партию)$")
 _DECLINE = re.compile(
-    r"^(?:нет|не|отмена|неверно|неправильно|не надо|давай не будем|я передумал[а]?|"
+    r"^(?:нет|не|отмена|отмени(?:те|ть)?|неверно|неправильно|не надо|давай не будем|я передумал[а]?|"
     r"я не это имел[а]? в виду|не это)$"
 )
 
@@ -1566,7 +1587,9 @@ def _route_once(
 
     for kind, pattern in _CONTROL_PATTERNS:
         if pattern.search(normalized.text):
-            if kind is CommandKind.START and _START_NEGATED.search(normalized.text):
+            if kind is CommandKind.START and (
+                _START_NEGATED.search(normalized.text) or _START_QUESTION.search(normalized.text)
+            ):
                 continue
             if kind is CommandKind.POSITION_QUERY and _RULES_FRAME.search(normalized.text):
                 # «может ли пешка превратиться на восьмой горизонтали» names a
@@ -1592,6 +1615,10 @@ def _route_once(
             if kind is CommandKind.COLOR_CHOICE and colour_asked is None:
                 # A colour named without asking for it: let the later patterns read it.
                 continue
+            if kind is CommandKind.COLOR_CHOICE and parse_level_value(normalized.text) is not None:
+                # «я играю черными уровень 10» specifies both colour and strength for a new game.
+                # Keep `colour_asked` so conversation confirms replacing an engaged game and preserves the side.
+                kind = CommandKind.NEW_GAME
             screen_asked = parse_screen(normalized.text) if kind is CommandKind.SCREEN else None
             level_asked = parse_level(normalized.text) if kind in _LEVEL_KINDS else None
             if kind is CommandKind.LEVEL and level_asked is None:
@@ -1770,6 +1797,8 @@ def parse_color_choice(text: str) -> RematchRequest | None:
     """Read the colour the player asks to play, or `None` when none is named."""
     match = _COLOR_CHOICE.search(text)
     if match is None:
+        return None
+    if _LEVEL_COMMAND.search(text) and parse_level_value(text) is None:
         return None
     # «мне играть белыми или черными» asks which side to take, not for one.
     if _COLOR_ALTERNATIVE.search(text) or _COLOR_ADVICE.search(text):

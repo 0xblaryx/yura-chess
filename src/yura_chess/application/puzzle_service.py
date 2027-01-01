@@ -45,7 +45,7 @@ from yura_chess.domain.puzzle import (
 )
 from yura_chess.presentation.move_speech import PIECE_NAMES, SoundEvent, Speech, describe_move
 from yura_chess.presentation.player_stats import solved_text, streak_text
-from yura_chess.presentation.position_speech import read_board
+from yura_chess.presentation.position_speech import read_board, read_sides
 from yura_chess.presentation.russian import plural_form
 from yura_chess.storage.database import run_transaction
 from yura_chess.storage.game_repository import GameRepository
@@ -493,10 +493,10 @@ class PuzzleService:
         board = open_puzzle.board()
         side = "белых" if board.turn == chess.WHITE else "черных"
         daily = ":" in open_puzzle.attempt.puzzle_id
-        reading = read_board(board, complete=daily).speech.text
         if daily:
             if open_puzzle.expired():
                 return PuzzleReply(_EXPIRED, active=False)
+            reading = read_sides(board).text
             if lead:
                 intro = f"{lead}Ход {side}."
             elif open_puzzle.is_replay:
@@ -508,6 +508,7 @@ class PuzzleService:
                 Speech.of(f"{intro} {reading} Назовите ход."),
                 active=True,
             )
+        reading = read_board(board, complete=False).speech.text
         return PuzzleReply(
             Speech.of(f"{lead}Задача, ход {side}. {reading} Назовите лучший ход."),
             active=True,

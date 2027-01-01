@@ -15,12 +15,16 @@ from yura_chess.domain.puzzle import PuzzleAttempt, PuzzleAttemptStatus, daily_c
 from yura_chess.presentation.move_speech import (
     PAUSE_MARKUP,
     PIECE_NAMES,
+    PIECE_NAMES_PLURAL,
     SoundEvent,
     SoundLibrary,
     add_move_sounds,
     add_pauses,
 )
 from yura_chess.voice.normalizer import normalize
+
+_SINGULAR_BY_NAME = {name: piece for piece, name in PIECE_NAMES.items()}
+_PLURAL_BY_NAME = {name: piece for piece, name in PIECE_NAMES_PLURAL.items()}
 
 
 def test_each_daily_position_is_fully_spoken_with_sound_and_extended_pauses(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -47,21 +51,31 @@ def test_each_daily_position_is_fully_spoken_with_sound_and_extended_pauses(monk
         spoken = speech.spoken()
         assert len(speech.text) <= TEXT_LIMIT and len(spoken) <= TTS_LIMIT, puzzle.id
         assert spoken.startswith("<speaker ") and PAUSE_MARKUP in spoken, puzzle.id
+        assert "горизонталь" not in speech.text, puzzle.id
         board = chess.Board(puzzle.fen)
         board.push_uci(puzzle.moves[0])
         side = "белых" if board.turn == chess.WHITE else "черных"
-        assert f"Ход {side}" in spoken, puzzle.id
+        assert f"Ход {side}." in spoken, puzzle.id
+        # Side-to-move is read first so the solver hears their own pieces first.
+        first_side = f"У {side}:"
+        second_side = "У черных:" if board.turn == chess.WHITE else "У белых:"
+        assert spoken.index(first_side) < spoken.index(second_side), puzzle.id
         expected = Counter(
-            ("белые" if piece.color else "черные", PIECE_NAMES[piece.piece_type], chess.square_name(sq))
+            ("белых" if piece.color else "черных", piece.piece_type, chess.square_name(sq))
             for sq, piece in board.piece_map().items()
         )
         heard = Counter()
-        for colour, pieces in re.findall(r"(белые|черные) — ([^.;]+)", spoken):
-            for piece in pieces.split(", "):
-                name, square = piece.split(" ", 1)
-                assert re.fullmatch(r"[а-яё]+ [а-яё]+", square), puzzle.id
-                (token,) = normalize(square).signature
-                heard[colour, name, token.value] += 1
+        for colour, listing in re.findall(r"У (белых|черных): ([^.]+)\.", spoken):
+            for group in listing.split("; "):
+                piece_word, squares_text = group.split(" ", 1)
+                squares = squares_text.split(", ")
+                lookup = _SINGULAR_BY_NAME if len(squares) == 1 else _PLURAL_BY_NAME
+                assert piece_word in lookup, (puzzle.id, group)
+                piece_type = lookup[piece_word]
+                for square in squares:
+                    assert re.fullmatch(r"[а-яё]+ [а-яё]+", square), puzzle.id
+                    (token,) = normalize(square).signature
+                    heard[colour, piece_type, token.value] += 1
         assert heard == expected, puzzle.id
         heard_ids.add(puzzle.id)
         day += timedelta(days=1)

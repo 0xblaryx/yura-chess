@@ -3142,12 +3142,74 @@ def test_bare_and_coordinate_en_passant_resolution_and_diagnostics() -> None:
         ("отмена партии чей ход", CommandKind.POSITION_QUERY),
         ("как работает отмена хода", CommandKind.UNKNOWN),
         ("чей сейчас ход", CommandKind.POSITION_QUERY),
+        # 2026-12 corpus gaps: game lifecycle, undo/ASR, board/repeat, checkmate, exit, puzzle follow-ups.
+        ("начать новую", CommandKind.NEW_GAME),
+        ("алиса начать новую", CommandKind.NEW_GAME),
+        ("начать партию", CommandKind.START),
+        ("отмени партию", CommandKind.RESIGN),
+        ("алиса отмени партию", CommandKind.RESIGN),
+        ("отменить вход", CommandKind.UNDO),
+        ("алиса отменить вход", CommandKind.UNDO),
+        ("отмени", CommandKind.CANCEL_CLARIFY),
+        ("отменить", CommandKind.CANCEL_CLARIFY),
+        ("расположение всех фигур", CommandKind.POSITION_QUERY),
+        ("скажи расположение всех фигур", CommandKind.POSITION_QUERY),
+        ("шахматный стол покажи", CommandKind.POSITION_QUERY),
+        ("скажи еще разок", CommandKind.REPEAT_REPLY),
+        ("что еще раз", CommandKind.REPEAT_REPLY),
+        ("я играю черными уровень 10", CommandKind.NEW_GAME),
+        ("не хочу играть черными уровень 10", CommandKind.UNKNOWN),
+        ("ты будешь играть черными уровень 10", CommandKind.UNKNOWN),
+        ("почему я играю черными на уровне 10", CommandKind.UNKNOWN),
+        ("я не могу играть черными на уровне 10", CommandKind.UNKNOWN),
+        ("не хочу начать партию", CommandKind.UNKNOWN),
+        ("как начать партию", CommandKind.UNKNOWN),
+        ("не заканчивай играть", CommandKind.UNKNOWN),
+        ("не хочу заканчивать играть", CommandKind.UNKNOWN),
+        ("когда мы закончим играть", CommandKind.UNKNOWN),
+        ("вам шах и мат", CommandKind.POSITION_QUERY),
+        ("у тебя мат", CommandKind.POSITION_QUERY),
+        ("у вас мат", CommandKind.POSITION_QUERY),
+        ("алиса выключи режим шахмат", CommandKind.EXIT),
+        ("алиса выключи режим", CommandKind.EXIT),
+        ("выключи режим тренера", CommandKind.TRAINING),
+        ("алиса все хватит я не хочу сейчас играть", CommandKind.EXIT),
+        ("нет все заканчиваем играть", CommandKind.EXIT),
+        ("алиса еще раз задача", CommandKind.PUZZLE),
+        ("алиса а в чем задача", CommandKind.PUZZLE),
     ],
 )
 def test_real_transcript_command_aliases_and_non_collisions(utterance: str, expected_kind: CommandKind) -> None:
     routed = route(utterance, chess.Board())
 
     assert routed.kind is expected_kind, utterance
+
+
+def test_asr_queen_and_castling_mishearings_resolve_safely() -> None:
+    queen_board = chess.Board("4k3/8/8/8/8/8/8/3QK3 w - - 0 1")
+    castle_board = chess.Board("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1")
+    promo_board = chess.Board("4k3/P7/8/8/8/8/8/4K3 w - - 0 1")
+
+    assert route("first d 3", queen_board).move == "d1d3"
+    assert route("first", queen_board).kind is CommandKind.CLARIFY
+    pending_promo = route("a7 a8", promo_board).clarification
+    assert pending_promo is not None
+    assert route("first", promo_board, pending=pending_promo).move == "a7a8q"
+    assert route("a7 a8 first", promo_board).move == "a7a8q"
+
+    assert route("лакировка", castle_board).move == "e1g1"
+    assert route("короткая лакировка", castle_board).move == "e1g1"
+    assert route("длинная лакировка", castle_board).move == "e1c1"
+    for blocked in (
+        "а в какую сторону делается короткая лакировка",
+        "как сделать лакировку",
+        "без короткой лакировки",
+        "отмени длинную лакировку",
+        "короткая или длинная лакировка",
+        "лакировка не короткая",
+        "рокировка не короткая",
+    ):
+        assert route(blocked, castle_board).kind is CommandKind.UNKNOWN, blocked
 
 
 def test_opponent_past_move_question_with_trailing_move_description_does_not_execute_a_capture() -> None:

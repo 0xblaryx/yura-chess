@@ -44,6 +44,8 @@ _PIECES: dict[str, str] = {
     "ферзя": "Q",
     "ферзю": "Q",
     "ферзем": "Q",
+    # Yandex ASR frequently transliterates «ферзь» as English «first».
+    "first": "Q",
     "королева": "Q",
     "королеву": "Q",
     "королевой": "Q",
@@ -159,7 +161,7 @@ _PROMOTIONS = frozenset(
 _PROMOTION_ANSWER = re.compile(
     r"^(?:(?:алиса|алис|юра) )?(?:пожалуйста )?"
     r"(?:(?:преврат(?:и|ить|им)|превращ(?:аю|аем|ай)|став(?:ь|лю)) (?:пешку )?(?:в )?|пешку в |в )?"
-    r"(ферзь|ферзя|королева|королеву|ладья|ладью|слон|слона|конь|коня)"
+    r"(ферзь|ферзя|first|королева|королеву|ладья|ладью|слон|слона|конь|коня)"
     r"(?: пожалуйста)?$"
 )
 
@@ -219,7 +221,7 @@ _VICTIM_MODIFIERS = _WHITE_VICTIM_MODIFIERS | _BLACK_VICTIM_MODIFIERS | _NEUTRAL
 # A promotion piece can be named without the word «превращение», but only in
 # the nominative/accusative and only on the last rank. Instrumental forms such
 # as «c5 d3 конем» describe the moving piece, not a promotion.
-_IMPLICIT_PROMOTION_PIECES = frozenset({"ферзь", "ферзя", "ладья", "ладью", "слон", "слона", "конь", "коня"})
+_IMPLICIT_PROMOTION_PIECES = frozenset({"ферзь", "ферзя", "first", "ладья", "ладью", "слон", "слона", "конь", "коня"})
 
 # Filler that carries no move information; unlike unknown words it costs no confidence.
 _FILLER = frozenset(
@@ -258,18 +260,25 @@ _FILLER = frozenset(
     }
 )
 
-_CASTLE = re.compile(r"рокир")
+# Yandex ASR occasionally mishears «рокировка» as «лакировка».
+_CASTLE = re.compile(r"рокир|лакир")
 _CASTLE_NOTATION = re.compile(r"(?<!\w)(?:0|о|o)\s*(?:-|тире)?\s*(?:0|о|o)(?:\s*(?:-|тире)?\s*(?:0|о|o))?(?!\w)")
 # Matched per word rather than across the utterance: the bare "больш" stem also
 # opens "большое спасибо", and a stray match castles to the side nobody asked for.
 # Only the feminine forms agree with "рокировка".
 _CASTLE_LONG = re.compile(r"^(?:длинн|ферзев)|^больш(?:ая|ую|ой)$")
-# Asking what castling is, never asking for it.
-_CASTLE_ASKED_ABOUT = re.compile(r"\bчто такое\b|\bчто значит\b|\bэто что\b|\bобъясни\w*\b|\bрасскажи\w*\b")
-# Only right before the word: «без рокировки» refuses it, «рокируй без лишних слов» does not.
+# Asking what castling is or how it works, never asking for it.
+_CASTLE_ASKED_ABOUT = re.compile(
+    r"\bчто такое\b|\bчто значит\b|\bэто что\b|\bобъясни\w*\b|\bрасскажи\w*\b|"
+    r"\bв какую сторону\b|\bкак\b|\bможно ли\b|\bможет ли\b|\bмогу ли\b|\bпочему\b|\bзачем\b|\bкогда\b"
+)
+# Only right before the word (or a side adjective before it): «без короткой рокировки» refuses it,
+# while «рокируй без лишних слов» does not.
 _CASTLE_REFUSED_BY = re.compile(r"^(?:без|вместо|отмен)")
-# «не» belongs to a castling command only when it picks the side, as in «рокировка не длинная».
+_CASTLE_SHORT = re.compile(r"^(?:коротк|мал|королевск)")
+# «не» belongs to a castling command only when it narrows out the long side («рокировка не длинная»).
 _CASTLE_SIDE = re.compile(r"^(?:длинн|коротк|больш|мал|ферзев|королевск)")
+_CASTLE_CHOICE = frozenset({"или", "либо"})
 _NOTATION_WORDS = frozenset({"0", "о", "o"})
 # Letters and digits are separate runs, so ASR output glued as "е4" or "e4" still
 # tokenises into a file and a rank instead of one unrecognised word.
@@ -342,10 +351,26 @@ def _castle_commanded(words: tuple[str, ...], lowered: str, castle_word: int) ->
     """Whether the utterance asks to castle, rather than refusing, questioning or naming the move."""
     if _CASTLE_ASKED_ABOUT.search(lowered):
         return False
+    if any(word in _CASTLE_CHOICE for word in words):
+        return False
     if castle_word > 0 and _CASTLE_REFUSED_BY.match(words[castle_word - 1]):
         return False
+    if (
+        castle_word > 1
+        and _CASTLE_SIDE.match(words[castle_word - 1])
+        and _CASTLE_REFUSED_BY.match(words[castle_word - 2])
+    ):
+        return False
+    has_long = any(
+        _CASTLE_LONG.match(word) and (index == 0 or words[index - 1] != "не") for index, word in enumerate(words)
+    )
+    has_short = any(
+        _CASTLE_SHORT.match(word) and (index == 0 or words[index - 1] != "не") for index, word in enumerate(words)
+    )
+    if has_long and has_short:
+        return False
     return all(
-        _CASTLE_SIDE.match(words[index + 1] if index + 1 < len(words) else "")
+        _CASTLE_LONG.match(words[index + 1] if index + 1 < len(words) else "")
         for index, word in enumerate(words)
         if word == "не"
     )

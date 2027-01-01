@@ -67,7 +67,8 @@ _YOUR_WORDS = frozenset(
 _NEXT_PAGE = re.compile(r"\b(дальше|далее|дальнейш)")
 WHOLE_BOARD_REQUEST = re.compile(
     r"\b(?:всю|все|полн\w+)\s+(?:доск|позици|расстановк)\w*|"
-    r"\b(?:доск|позици|расстановк)\w*\s+(?:целиком|полностью)"
+    r"\b(?:доск|позици|расстановк)\w*\s+(?:целиком|полностью)|"
+    r"\bрасположен\w*\s+всех\s+фигур\b"
 )
 # Anchored for the router: «ферзь через всю доску на a8» names a move, not a request.
 WHOLE_BOARD_ONLY = re.compile(rf"^(?:{WHOLE_BOARD_REQUEST.pattern})$")
@@ -137,7 +138,10 @@ LAST_MOVE = re.compile(
 )
 MULTIPLE_MOVES = re.compile(r"^(?:повтори(?:ть|т|л)?|напомни|назови)(?: еще раз)? (?:последние |предыдущие )?ходы$")
 _OPPONENT_MOVE_QUERY = OPPONENT_MOVE_QUERY
-MATE_STATUS = re.compile(r"^(?:(?:я )?спрашиваю )?(?:(?:есть ли|на доске) )?(?:шах и )?мат(?: сейчас)?$")
+MATE_STATUS = re.compile(
+    r"^(?:(?:я )?спрашиваю )?(?:(?:есть ли|на доске) )?(?:шах и )?мат(?: сейчас)?$|"
+    r"^(?:(?:а |ну |так )?(?:тебе|вам|у тебя|у вас|мне) (?:шах и )?мат)$"
+)
 _NUMBER_WORDS = {
     "один": 1,
     "два": 2,
@@ -574,6 +578,17 @@ def describe_side(board: chess.Board, colour: chess.Color) -> Speech:
     if not listing:
         return Speech.of(f"У {COLOUR_GENITIVE[colour]} фигур нет.")
     return Speech.of(f"У {COLOUR_GENITIVE[colour]}: {listing}.")
+
+
+def read_sides(board: chess.Board) -> Speech:
+    """Read a sparse position side by side, side-to-move first.
+
+    Grouping by colour instead of rank avoids repeated rank headers and colour
+    switches, which cuts spoken length nearly in half for voice-only puzzles.
+    """
+    first = describe_side(board, board.turn).text
+    second = describe_side(board, not board.turn).text
+    return Speech.of(f"{first} {second}")
 
 
 def read_board(board: chess.Board, page: int = 0, *, complete: bool = False) -> PositionAnswer:

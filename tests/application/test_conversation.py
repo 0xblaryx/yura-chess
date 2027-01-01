@@ -1618,18 +1618,24 @@ async def test_expired_daily_blocks_resign_and_answer_requests_from_resigning_ga
     monkeypatch.setattr(puzzle_service, "_moscow_day", lambda: day)
     conversation = subject(session_factory, offline_settings)
     started = await conversation.handle(OWNER, "новая игра", context(1))
-    game_id = started.state.game_id
+    played = await conversation.handle(OWNER, "пешка е два е четыре", context(2), started.state)
+    game_id = played.state.game_id
     assert game_id is not None
+    with session_scope(session_factory) as session:
+        initial_moves = GameRepository(session).load(game_id, OWNER).moves
+    assert len(initial_moves) >= 2
 
-    for idx, phrase in enumerate(("я сдаюсь", "покажи ответ", "покажи ответ задачи дня")):
-        opened = await conversation.handle(OWNER, "задача дня", context(10 + idx * 3), started.state)
+    for idx, phrase in enumerate(("я сдаюсь", "покажи ответ", "покажи ответ задачи дня", "отмени", "отменить")):
+        opened = await conversation.handle(OWNER, "задача дня", context(10 + idx * 3), played.state)
         day += timedelta(days=1)
         expired_reply = await conversation.handle(OWNER, phrase, context(11 + idx * 3), opened.state)
         assert expired_reply.speech.text == "Новая задача уже доступна. Скажите «задача дня»."
         assert expired_reply.state.pending_action is None
         await conversation.handle(OWNER, "да", context(12 + idx * 3), expired_reply.state)
         with session_scope(session_factory) as session:
-            assert GameRepository(session).load(game_id, OWNER).status is GameStatus.ACTIVE
+            loaded = GameRepository(session).load(game_id, OWNER)
+            assert loaded.status is GameStatus.ACTIVE
+            assert loaded.moves == initial_moves
 
 
 async def test_stale_pending_resign_and_hint_do_not_hijack_open_puzzle(
@@ -2926,6 +2932,106 @@ async def test_the_puzzle_section_points_back_to_the_game_while_a_puzzle_is_open
 
     assert "вернуться к партии" in reply.speech.text
     assert await PuzzleService(session_factory).find_open(OWNER) is not None
+
+
+async def test_puzzle_move_telemetry_records_against_puzzle_board_not_active_game(
+    session_factory: sessionmaker[Session],
+    offline_settings: Settings,
+) -> None:
+    conversation = subject(session_factory, offline_settings)
+    started = await conversation.handle(OWNER, "", context(1, new=True))
+    opened = await conversation.handle(OWNER, "задача дня", context(2), started.state)
+    active = await PuzzleService(session_factory).find_open(OWNER)
+    assert active is not None
+    puzzle_board = active.board()
+    solution = active.expected
+    spoken_move = f"{solution[:2]} {solution[2:]}"
+
+    solved = await conversation.handle(OWNER, spoken_move, context(3), opened.state)
+
+    assert "У " in opened.speech.text and "горизонталь" not in opened.speech.text
+    assert solved.sound is SoundEvent.SUCCESS
+    with session_scope(session_factory) as session:
+        usage = session.get(UsageRequestRow, request_key("shell", "conversation", "3"))
+        transcript = session.scalars(
+            select(AsrTranscriptRow).where(AsrTranscriptRow.request_key == request_key("shell", "conversation", "3"))
+        ).one()
+    assert usage is not None
+    assert (usage.command_kind, usage.resolution_status, usage.routing_outcome) == ("move", "resolved", "handled")
+    assert transcript.outcome == "resolved"
+    assert transcript.legal_move_count == puzzle_board.legal_moves.count()
+
+
+async def test_puzzle_resume_prompt_accepts_solution_move_in_one_turn(
+    session_factory: sessionmaker[Session],
+    offline_settings: Settings,
+) -> None:
+    conversation = subject(session_factory, offline_settings)
+    opened = await conversation.handle(OWNER, "задача дня", context(1, new=True))
+    active = await PuzzleService(session_factory).find_open(OWNER)
+    assert active is not None
+    spoken_move = f"{active.expected[:2]} {active.expected[2:]}"
+
+    prompted = await conversation.handle(OWNER, "", context(2, new=True), opened.state)
+    assert prompted.state.pending_action is not None
+    assert prompted.state.pending_action.kind is CommandKind.PUZZLE
+
+    solved = await conversation.handle(OWNER, spoken_move, context(3), prompted.state)
+
+    assert solved.sound is SoundEvent.SUCCESS
+    assert solved.state.pending_action is None
+    assert await PuzzleService(session_factory).find_open(OWNER) is None
+    with session_scope(session_factory) as session:
+        usage = session.get(UsageRequestRow, request_key("shell", "conversation", "3"))
+    assert usage is not None
+    assert (usage.command_kind, usage.resolution_status, usage.routing_outcome) == ("move", "resolved", "handled")
+
+
+async def test_stale_continue_prompt_keeps_illegal_move_on_game_without_puzzle_reroute(
+    session_factory: sessionmaker[Session],
+    offline_settings: Settings,
+) -> None:
+    conversation = subject(session_factory, offline_settings)
+    started = await conversation.handle(OWNER, "", context(1, new=True))
+    prompted = await conversation.handle(OWNER, "", context(2, new=True), started.state)
+    assert prompted.state.pending_action is not None
+    assert prompted.state.pending_action.kind is CommandKind.CONTINUE
+
+    # Parallel session opens daily puzzle while session A still holds CONTINUE.
+    await conversation.handle(OWNER, "задача дня", context(3), started.state)
+    active = await PuzzleService(session_factory).find_open(OWNER)
+    assert active is not None
+    puzzle_move = f"{active.expected[:2]} {active.expected[2:]}"
+
+    reply = await conversation.handle(OWNER, puzzle_move, context(4), prompted.state)
+
+    assert reply.sound is not SoundEvent.SUCCESS
+    assert await PuzzleService(session_factory).find_open(OWNER) is not None
+    with session_scope(session_factory) as session:
+        usage = session.get(UsageRequestRow, request_key("shell", "conversation", "4"))
+    assert usage is not None
+    assert usage.routing_outcome == "illegal_move"
+
+
+async def test_colour_and_level_under_continue_confirms_and_preserves_corrected_colour(
+    session_factory: sessionmaker[Session],
+    offline_settings: Settings,
+) -> None:
+    conversation = subject(session_factory, offline_settings)
+    started = await conversation.handle(OWNER, "новая игра", context(1))
+    played = await conversation.handle(OWNER, "пешка е два е четыре", context(2), started.state)
+    original_game_id = played.state.game_id
+    prompted = await conversation.handle(OWNER, "", context(3, new=True), played.state)
+    assert prompted.state.pending_action is not None
+    assert prompted.state.pending_action.kind is CommandKind.CONTINUE
+
+    asked = await conversation.handle(OWNER, "не хочу черными давай белыми уровень 10", context(4), prompted.state)
+    assert "Начать новую партию" in asked.speech.text
+    assert asked.state.game_id == original_game_id
+
+    confirmed = await conversation.handle(OWNER, "да", context(5), asked.state)
+    assert confirmed.state.game_id != original_game_id
+    assert "белыми, уровень 10" in confirmed.speech.text
 
 
 @pytest.mark.parametrize(
