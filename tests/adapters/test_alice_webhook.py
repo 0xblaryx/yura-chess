@@ -557,7 +557,11 @@ async def test_a_split_move_survives_the_alice_state_round_trip(
             owner_key(SecretStr(TEST_IDENTITY_SALT), USER_A, "device-1"),
         )
 
-    assert partial["session_state"]["clarification"] == {"heard": "пешка е два", "candidates": []}
+    assert partial["session_state"]["clarification"] == {
+        "heard": "пешка е два",
+        "candidates": [],
+        "scope": f"g:{opened['user_state_update']['game_id']}:1",
+    }
     assert moved["user_state_update"]["revision"] > opened["user_state_update"]["revision"]
     assert game.moves[0] == "e2e4"
 
@@ -2812,3 +2816,17 @@ async def test_hide_and_show_board_suppresses_and_restores_webhook_card(
         ).json()
         assert "card" in restored["response"]
         assert images.calls == 2
+
+
+async def test_malformed_session_clarification_candidates_are_dropped_safely(
+    session_factory: sessionmaker[Session],
+) -> None:
+    async with build_client(session_factory) as client:
+        started = (await client.post("/alice/webhook", json=alice_request(1, command="", new=True))).json()
+        tampered = dict(started["session_state"])
+        tampered["clarification"] = {"heard": "f 3", "candidates": ["xx", "g1f3"]}
+        replied = await client.post("/alice/webhook", json=alice_request(2, command="да", session_state=tampered))
+
+    assert replied.status_code == 200
+    body = replied.json()
+    assert "clarification" not in body["session_state"]

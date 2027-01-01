@@ -842,7 +842,7 @@ def test_completing_an_incomplete_move_never_picks_between_legal_candidates() ->
     assert set(completed.clarification.candidates) == {"b1d2", "f3d2"}
 
 
-@pytest.mark.parametrize("utterance", ["жэ три", "дэ два дэ четыре"])
+@pytest.mark.parametrize("utterance", ["пешка жэ три", "дэ два дэ четыре"])
 def test_a_standalone_move_can_replace_an_incomplete_move(utterance: str) -> None:
     board = chess.Board()
     started = route("конь жэ один", board, confidence_threshold=0.8)
@@ -852,6 +852,183 @@ def test_a_standalone_move_can_replace_an_incomplete_move(utterance: str) -> Non
 
     assert started.kind is CommandKind.CLARIFY
     assert replacement == standalone
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "expected_kind"),
+    [
+        ("слон", "ц 4", CommandKind.ILLEGAL_MOVE),
+        ("пешка е 2", "д 4", CommandKind.ILLEGAL_MOVE),
+        ("конь", "е 4", CommandKind.CLARIFY),
+        ("конь жэ один", "жэ три", CommandKind.ILLEGAL_MOVE),
+    ],
+)
+def test_lone_destination_does_not_silently_switch_prompted_piece_or_source(
+    first: str, second: str, expected_kind: CommandKind
+) -> None:
+    board = chess.Board()
+    started = route(first, board, confidence_threshold=0.8)
+    follow_up = route(second, board, pending=started.clarification, confidence_threshold=0.8)
+
+    assert started.kind is CommandKind.CLARIFY
+    assert follow_up.kind is expected_kind
+    assert follow_up.move is None
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected_move"),
+    [
+        ("конь", "g1f3"),
+        ("конем", "g1f3"),
+        ("пешка", "f2f3"),
+        ("пешкой", "f2f3"),
+        ("g 1", "g1f3"),
+        ("с g 1", "g1f3"),
+        ("с поля f 2", "f2f3"),
+        ("f 2", "f2f3"),
+    ],
+)
+def test_ambiguous_destination_can_be_narrowed_by_piece_or_origin(reply: str, expected_move: str) -> None:
+    board = chess.Board()
+    ambiguous = route("f 3", board, confidence_threshold=0.8)
+    assert ambiguous.kind is CommandKind.CLARIFY
+    assert ambiguous.clarification is not None
+    assert set(ambiguous.clarification.candidates) == {"g1f3", "f2f3"}
+
+    narrowed = route(reply, board, pending=ambiguous.clarification, confidence_threshold=0.8)
+    assert narrowed.kind is CommandKind.MOVE
+    assert narrowed.move == expected_move
+
+
+def test_ambiguous_destination_can_be_narrowed_by_ordinal_and_keeps_candidates_on_tie() -> None:
+    board = chess.Board()
+    ambiguous = route("f 3", board, confidence_threshold=0.8)
+    assert ambiguous.clarification is not None
+    first_uci, second_uci = ambiguous.clarification.candidates
+
+    assert route("первый", board, pending=ambiguous.clarification).move == first_uci
+    assert route("второй вариант", board, pending=ambiguous.clarification).move == second_uci
+
+    two_knights = chess.Board(TWO_KNIGHTS_FEN)
+    tied = route("конь дэ два", two_knights, confidence_threshold=0.8)
+    assert tied.clarification is not None
+    still_tied = route("конь", two_knights, pending=tied.clarification, confidence_threshold=0.8)
+    assert still_tied.kind is CommandKind.CLARIFY
+    assert still_tied.clarification is not None
+    assert set(still_tied.clarification.candidates) == {"b1d2", "f3d2"}
+
+    # Fresh unrelated move still replaces an open ambiguity cleanly.
+    switched = route("е 2 е 4", board, pending=ambiguous.clarification, confidence_threshold=0.8)
+    assert switched.kind is CommandKind.MOVE
+    assert switched.move == "e2e4"
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "expected_move"),
+    [
+        ("пешка е 5", "е 4", "e2e4"),
+        ("конь е 4", "f 3", "g1f3"),
+        ("конь бэ е 4", "цэ три", "b1c3"),
+    ],
+)
+def test_rejected_empty_destination_preserves_piece_when_destination_is_corrected(
+    first: str, second: str, expected_move: str
+) -> None:
+    board = chess.Board()
+    started = route(first, board, confidence_threshold=0.8)
+    follow_up = route(second, board, pending=started.clarification, confidence_threshold=0.8)
+
+    assert started.kind is CommandKind.CLARIFY
+    assert follow_up.kind is CommandKind.MOVE
+    assert follow_up.move == expected_move
+
+    # Explicit source file hints («конь бэ е 4», «конь эй е 4») must not be dropped to dispatch g1f3.
+    wrong_knight = route("конь бэ е 4", board, confidence_threshold=0.8)
+    assert route("эф три", board, pending=wrong_knight.clarification, confidence_threshold=0.8).move is None
+    wrong_a_knight = route("конь эй е 4", board, confidence_threshold=0.8)
+    assert route("эф три", board, pending=wrong_a_knight.clarification, confidence_threshold=0.8).move is None
+
+
+def test_narrowing_never_bypasses_resolver_constraints_or_renumbers_stale_candidates() -> None:
+    # Victim and en-passant constraints still reject illegal claims during ambiguity.
+    board = chess.Board("rnbqkb1r/ppp1pppp/5n2/3p4/4P3/2N5/PPPP1PPP/R1BQKBNR w KQkq - 2 3")
+    ambiguous = route("д 5", board, confidence_threshold=0.8)
+    assert ambiguous.clarification is not None
+    assert set(ambiguous.clarification.candidates) == {"c3d5", "e4d5"}
+    assert route("конь берет ферзя на д 5", board, pending=ambiguous.clarification).kind is CommandKind.ILLEGAL_MOVE
+    assert route("пешка на проходе", board, pending=ambiguous.clarification).kind is CommandKind.ILLEGAL_MOVE
+
+    # Distinct rank, destination preposition, multi-piece conflict, filler, weak file, and high threshold stay guarded.
+    start = chess.Board()
+    f3 = route("f 3", start, confidence_threshold=0.8)
+    assert f3.clarification is not None
+    assert route("конь f 3 1", start, pending=f3.clarification).kind is not CommandKind.MOVE
+    assert route("на g 1", start, pending=f3.clarification).kind is not CommandKind.MOVE
+    assert route("конь и пешка с g 1", start, pending=f3.clarification).kind is not CommandKind.MOVE
+    assert route("конь б", start, pending=f3.clarification).kind is not CommandKind.MOVE
+    assert route("ты ходи конем", start, pending=f3.clarification).kind is not CommandKind.MOVE
+    assert route("пешка с 2", start, pending=f3.clarification).move is None
+    assert route("пешка f 3", start, pending=f3.clarification, confidence_threshold=0.99).kind is CommandKind.CLARIFY
+
+    # «конь с 3» and «конь на эф» on TWO_KNIGHTS_FEN must not misparse prep «с» / dropped «на» into f3d2.
+    two_knights = chess.Board(TWO_KNIGHTS_FEN)
+    knights_d2 = route("конь дэ два", two_knights, confidence_threshold=0.8)
+    assert knights_d2.clarification is not None
+    assert route("конь с 3", two_knights, pending=knights_d2.clarification).move == "b1c3"
+    assert route("конь на эф", two_knights, pending=knights_d2.clarification).move is None
+
+    # Cyrillic file «а» works symmetrically with Latin «a» for origin narrowing.
+    a3 = route("а 3", start, confidence_threshold=0.8)
+    assert a3.clarification is not None
+    assert route("а 2", start, pending=a3.clarification, confidence_threshold=0.8).move == "a2a3"
+    assert route("с а 2", start, pending=a3.clarification, confidence_threshold=0.8).move == "a2a3"
+
+    # Bare digits («два») collide with rank vs option index and stay on CLARIFY.
+    after_e4_e5 = chess.Board("rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2")
+    three_way = route("f 3", after_e4_e5, confidence_threshold=0.8)
+    assert three_way.clarification is not None
+    assert len(three_way.clarification.candidates) == 3
+    bare_two = route("два", after_e4_e5, pending=three_way.clarification, confidence_threshold=0.8)
+    assert bare_two.kind is CommandKind.CLARIFY
+    assert bare_two.clarification == three_way.clarification
+
+    # Stale candidates after another move must never be renumbered for «первый».
+    changed = after_e4_e5.copy()
+    changed.push_uci("g1h3")
+    changed.push_uci("b8c6")
+    stale_ordinal = route("первый", changed, pending=three_way.clarification, confidence_threshold=0.8)
+    assert stale_ordinal.kind is not CommandKind.MOVE
+    assert stale_ordinal.move is None
+
+
+@pytest.mark.parametrize(
+    ("utterance", "expected_kind"),
+    [
+        ("не хочу новую игру", CommandKind.UNKNOWN),
+        ("не новую игру", CommandKind.UNKNOWN),
+        ("только не новую партию", CommandKind.UNKNOWN),
+        ("продолжить а не новую игру", CommandKind.UNKNOWN),
+        ("ну не хочу новую игру", CommandKind.UNKNOWN),
+        ("нет не хочу новую игру", CommandKind.UNKNOWN),
+        ("не хочу играть за черных", CommandKind.UNKNOWN),
+        ("давай не будем начинать новую партию", CommandKind.UNKNOWN),
+        ("алиса как начать новую партию", CommandKind.UNKNOWN),
+        ("можно ли начать новую партию", CommandKind.UNKNOWN),
+        ("как начать новую партию", CommandKind.UNKNOWN),
+        ("сначала скажи чей ход", CommandKind.POSITION_QUERY),
+        ("давай заново", CommandKind.NEW_GAME),
+        ("давай заново сыграем", CommandKind.NEW_GAME),
+        ("партия заново", CommandKind.NEW_GAME),
+        ("сначала", CommandKind.NEW_GAME),
+        ("начать всю партию заново", CommandKind.NEW_GAME),
+        ("начать всю партию сначала", CommandKind.NEW_GAME),
+        ("начать полную партию заново", CommandKind.NEW_GAME),
+    ],
+)
+def test_new_game_rejects_negations_questions_and_clause_leading_snachala(
+    utterance: str, expected_kind: CommandKind
+) -> None:
+    assert route(utterance, chess.Board()).kind is expected_kind
 
 
 def test_undo_command_carries_the_requested_full_move_count() -> None:
@@ -1810,6 +1987,56 @@ def test_a_capture_claimed_after_the_recovered_rank_is_not_dropped_to_play_a_qui
     assert routed.move is None
 
 
+@pytest.mark.parametrize("utterance", ["пешка f 4 5", "пешка а 2 3"])
+def test_trailing_distinct_rank_is_not_dropped_to_play_prefix_square(utterance: str) -> None:
+    routed = route(utterance, chess.Board())
+
+    assert routed.kind is not CommandKind.MOVE
+    assert routed.move is None
+
+
+@pytest.mark.parametrize(
+    ("utterance", "expected_move"),
+    [
+        ("конь g 1 конь f 3", "g1f3"),
+        ("пешка е 2 пешка е 4", "e2e4"),
+    ],
+)
+def test_repeated_identical_piece_move_collapses_only_without_separators(utterance: str, expected_move: str) -> None:
+    board = chess.Board()
+    assert route(utterance, board).move == expected_move
+    assert route("конь g 1 и конь f 3", board).kind is CommandKind.CLARIFY
+    assert route("я конь g 1 ты конь f 3", board).kind is CommandKind.CLARIFY
+    assert route("конь g 1 пешка f 3", board).kind is CommandKind.CLARIFY
+    assert route("конь g 1 конь g 1", board).kind is CommandKind.CLARIFY
+
+
+@pytest.mark.parametrize(
+    ("utterance", "expected_kind"),
+    [
+        ("ходи", CommandKind.TURN_NUDGE),
+        ("алиса ходи", CommandKind.TURN_NUDGE),
+        ("ты ходи", CommandKind.TURN_NUDGE),
+        ("ваш ход", CommandKind.TURN_NUDGE),
+        ("сейчас твой ход", CommandKind.TURN_NUDGE),
+        ("играем в шахматы", CommandKind.START),
+        ("давай в шахматы", CommandKind.START),
+        ("поиграй со мной в шахматы", CommandKind.START),
+        ("я за белых", CommandKind.COLOR_CHOICE),
+        ("я за черных", CommandKind.COLOR_CHOICE),
+        ("ты умеешь играть в шахматы", CommandKind.HELP),
+        ("тренер", CommandKind.HELP),
+        ("я не знаю", CommandKind.DONT_KNOW),
+        ("я думаю", CommandKind.PAUSE),
+        ("какой ход был", CommandKind.POSITION_QUERY),
+        ("еще раз ход", CommandKind.POSITION_QUERY),
+        ("какой ход был у тебя", CommandKind.POSITION_QUERY),
+    ],
+)
+def test_ergonomy_batch_2_routing(utterance: str, expected_kind: CommandKind) -> None:
+    assert route(utterance, chess.Board()).kind is expected_kind
+
+
 @pytest.mark.parametrize(
     ("utterance", "expected"),
     [
@@ -2122,7 +2349,7 @@ def test_disabling_the_trainer_is_not_heard_as_enabling_it(utterance: str) -> No
         ("говори медленнее", CommandKind.PREFERENCE),
         ("тише едешь дальше будешь", CommandKind.UNKNOWN),
         ("подожди тише", CommandKind.UNKNOWN),
-        ("не хочу играть за черных", CommandKind.NEW_GAME),
+        ("не хочу играть за черных", CommandKind.UNKNOWN),
         ("как выйти из шаха", CommandKind.UNKNOWN),
         ("как выйти конем на эф три", CommandKind.MOVE),
         ("не выключай шахматы", CommandKind.UNKNOWN),

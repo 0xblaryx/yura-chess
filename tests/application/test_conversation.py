@@ -4512,7 +4512,134 @@ async def test_clarification_handles_unreachable_piece_missing_piece_and_promoti
             OWNER, PlayerColor.WHITE, initial_fen="4k3/8/8/8/8/8/8/R3K2R w - - 0 1"
         )
     multi = await conversation.handle(OWNER, "д 1", context(5), ConversationState(rooks.id, rooks.revision))
-    assert multi.speech.text == "Уточните: a1 d1 или e1 d1?" or multi.speech.text == "Уточните: e1 d1 или a1 d1?"
+    assert (
+        multi.speech.text == "Уточните: ладья a1 d1 или король e1 d1?"
+        or multi.speech.text == "Уточните: король e1 d1 или ладья a1 d1?"
+    )
+
+
+@pytest.mark.parametrize(
+    "utterance",
+    [
+        "не хочу новую игру",
+        "не новую игру",
+        "только не новую партию",
+        "продолжить а не новую игру",
+        "ну не хочу новую игру",
+        "нет не хочу новую игру",
+        "давай не будем начинать новую партию",
+        "алиса как начать новую партию",
+        "можно ли начать новую партию",
+        "не хочу играть за черных",
+        "как начать новую партию",
+        "сначала скажи чей ход",
+    ],
+)
+async def test_non_restart_phrases_do_not_resign_saved_game_on_resume_prompt(
+    utterance: str,
+    session_factory: sessionmaker[Session],
+    offline_settings: Settings,
+) -> None:
+    with session_scope(session_factory) as session:
+        repo = GameRepository(session)
+        game = repo.create_game(OWNER, PlayerColor.WHITE)
+
+    conversation = subject(session_factory, offline_settings)
+    prompt = await conversation.handle(OWNER, "", context(1, new=True))
+    assert prompt.state.pending_action is not None
+    assert prompt.state.pending_action.kind is CommandKind.CONTINUE
+
+    await conversation.handle(OWNER, utterance, context(2), prompt.state)
+    with session_scope(session_factory) as session:
+        still_active = GameRepository(session).load(game.id, OWNER)
+    assert still_active.status is GameStatus.ACTIVE
+
+
+async def test_stale_clarification_is_invalidated_when_board_revision_advances(
+    session_factory: sessionmaker[Session],
+    offline_settings: Settings,
+) -> None:
+    with session_scope(session_factory) as session:
+        repo = GameRepository(session)
+        game = repo.create_game(OWNER, PlayerColor.WHITE)
+        game = repo.append_moves(game.id, OWNER, game.revision, ("e2e4", "e7e5"))
+
+    conversation = subject(session_factory, offline_settings)
+    ambiguous = await conversation.handle(OWNER, "f 3", context(1), ConversationState(game.id, game.revision))
+    assert ambiguous.state.clarification is not None
+    assert len(ambiguous.state.clarification.candidates) == 3
+
+    with session_scope(session_factory) as session:
+        repo = GameRepository(session)
+        latest = repo.load(game.id, OWNER)
+        repo.append_moves(latest.id, OWNER, latest.revision, ("g1h3", "b8c6"))
+
+    after_change = await conversation.handle(OWNER, "первый", context(2), ambiguous.state)
+    with session_scope(session_factory) as session:
+        after_game = GameRepository(session).load(game.id, OWNER)
+    assert after_game.moves == ("e2e4", "e7e5", "g1h3", "b8c6")
+    assert after_change.state.clarification is None
+    assert "Позиция уже изменилась" in after_change.speech.text
+
+    # Partial prompt («конь») followed by board change must not play «е 4» or undo on «отмена».
+    partial = await conversation.handle(
+        OWNER, "конь", context(3), ConversationState(after_game.id, after_game.revision)
+    )
+    assert partial.state.clarification is not None
+    with session_scope(session_factory) as session:
+        repo = GameRepository(session)
+        latest = repo.load(after_game.id, OWNER)
+        repo.append_moves(latest.id, OWNER, latest.revision, ("d2d4", "d7d5"))
+
+    stale_move = await conversation.handle(OWNER, "е 4", context(4), partial.state)
+    stale_cancel = await conversation.handle(OWNER, "отмена", context(5), partial.state)
+    with session_scope(session_factory) as session:
+        unchanged = GameRepository(session).load(after_game.id, OWNER)
+    assert unchanged.moves == ("e2e4", "e7e5", "g1h3", "b8c6", "d2d4", "d7d5")
+    assert "Позиция уже изменилась" in stale_move.speech.text
+    assert "Позиция уже изменилась" in stale_cancel.speech.text
+
+    # Game clarification must never apply to a puzzle opened elsewhere.
+    game_a3 = await conversation.handle(OWNER, "а 3", context(6), ConversationState(unchanged.id, unchanged.revision))
+    assert game_a3.state.clarification is not None
+    await conversation.handle(OWNER, "решить задачу", context(7), ConversationState(unchanged.id, unchanged.revision))
+    stale_puzzle_pick = await conversation.handle(OWNER, "первый", context(8), game_a3.state)
+    assert "Позиция уже изменилась" in stale_puzzle_pick.speech.text
+    assert stale_puzzle_pick.state.clarification is None
+
+    # «я за черных» inside an open puzzle must not abandon the puzzle or switch the saved game.
+    in_puzzle_color = await conversation.handle(OWNER, "я за черных", context(9), stale_puzzle_pick.state)
+    assert "Сейчас открыта задача" in in_puzzle_color.speech.text
+    assert await conversation._puzzles.find_open(OWNER) is not None
+
+
+async def test_turn_nudge_is_turn_aware_and_does_not_abandon_open_puzzle(
+    session_factory: sessionmaker[Session],
+    offline_settings: Settings,
+) -> None:
+    with session_scope(session_factory) as session:
+        repo = GameRepository(session)
+        game = repo.create_game(OWNER, PlayerColor.WHITE)
+        game = repo.append_moves(game.id, OWNER, game.revision, ("e2e4", "e7e5"))
+
+    conversation = subject(session_factory, offline_settings)
+    midgame = await conversation.handle(OWNER, "ходи", context(1), ConversationState(game.id, game.revision))
+    assert midgame.speech.text == "Ваш ход. Скажите, какой фигурой и куда пойти."
+
+    # Inside an open puzzle, «ходи» reminds the player without abandoning the puzzle.
+    puzzle = await conversation.handle(OWNER, "решить задачу", context(2), midgame.state)
+    in_puzzle = await conversation.handle(OWNER, "ходи", context(3), puzzle.state)
+    assert "в задаче" in in_puzzle.speech.text
+    assert await conversation._puzzles.find_open(OWNER) is not None
+
+    # When the engine actually owes a turn, «ходи» resumes the owed engine move.
+    await conversation.handle(OWNER, "вернуться к партии", context(4), in_puzzle.state)
+    with session_scope(session_factory) as session:
+        repo = GameRepository(session)
+        latest = repo.load(game.id, OWNER)
+        owed = repo.append_moves(latest.id, OWNER, latest.revision, ("g1f3",))
+    resumed = await conversation.handle(OWNER, "алиса ходи", context(5), ConversationState(owed.id, owed.revision))
+    assert "Мой ход." in resumed.speech.text
 
 
 @pytest.mark.parametrize("start_phrase", ["давай еще в шахматы", "давай начнем партию"])

@@ -273,13 +273,23 @@ def _suffix(board_after: chess.Board) -> str:
     return ""
 
 
-def spoken_candidate(uci: str) -> str:
-    """Format a candidate move cleanly for speech, naming promotions in Russian."""
+_UCI_PATTERN = re.compile(r"^[a-h][1-8][a-h][1-8][qrbn]?$")
+
+
+def spoken_candidate(uci: str, board: chess.Board | None = None) -> str:
+    """Format a candidate move cleanly for speech, naming pieces and promotions in Russian."""
+    if not _UCI_PATTERN.fullmatch(uci):
+        return uci
     squares = f"{uci[:2]} {uci[2:4]}"
+    prefix = ""
+    if board is not None:
+        piece = board.piece_at(chess.parse_square(uci[:2]))
+        if piece is not None:
+            prefix = f"{PIECE_NAMES[piece.piece_type]} "
     if len(uci) == 5:
         piece_type = chess.Piece.from_symbol(uci[4]).piece_type
-        return f"{squares} с превращением в {PIECE_NAMES_ACCUSATIVE[piece_type]}"
-    return squares
+        return f"{prefix}{squares} с превращением в {PIECE_NAMES_ACCUSATIVE[piece_type]}"
+    return f"{prefix}{squares}"
 
 
 def join_choices(choices: list[str]) -> str:

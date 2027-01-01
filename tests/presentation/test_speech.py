@@ -584,6 +584,32 @@ def test_opponent_move_query_does_not_name_a_puzzle_side_yura() -> None:
         assert answer.speech.text == "Ходов еще не было. Сейчас ход белых."
 
 
+def test_player_last_move_ownership_and_additional_recall_forms() -> None:
+    board = chess.Board()
+    board.push_uci("e2e4")
+    board.push_uci("e7e5")
+
+    for utterance in ("мой последний ход", "какой был мой последний ход"):
+        own = answer_position_query(utterance, board, player=chess.WHITE)
+        assert own.query is PositionQuery.HISTORY
+        assert "e2 e4" in own.speech.text
+        assert "e7 e5" not in own.speech.text
+
+    for utterance in ("какой ход был", "какой сейчас был ход", "еще раз ход", "еще раз какой ход"):
+        last = answer_position_query(utterance, board, player=chess.WHITE)
+        assert last.query is PositionQuery.LAST_MOVE
+        assert "e7 e5" in last.speech.text
+
+    opponent = answer_position_query("какой ход был у тебя", board, player=chess.WHITE)
+    assert "Последний ход Юры: пешка e7 e5." in opponent.speech.text
+
+    # Fresh puzzle with only Black's setup move must not claim it as White's last move.
+    puzzle_board = chess.Board("4k3/8/8/8/8/8/8/4K2R b - - 0 1")
+    puzzle_board.push_uci("e8f8")
+    fresh_own = answer_position_query("мой последний ход", puzzle_board, player=chess.WHITE, opponent_name=None)
+    assert "e8 f8" not in fresh_own.speech.text
+
+
 def test_previous_moves_can_be_selected_by_distance_and_colour() -> None:
     board = chess.Board()
     for move in ("e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "a7a6", "b5a4", "g8f6"):

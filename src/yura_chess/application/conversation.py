@@ -32,9 +32,11 @@ from yura_chess.application.command_router import (
     TrainingRequest,
     confirmation_answer,
     contains_multiple_moves,
+    is_ordinal_choice,
     parse_color_choice,
     parse_level_value,
     route,
+    strip_vocatives,
 )
 from yura_chess.application.game_service import (
     GameService,
@@ -146,6 +148,53 @@ _PERSONA_ANSWERS = {
 }
 _SCREEN_BIGGER_ANSWER = "На весь экран переключить не могу. Читаю доску."
 _SCREEN_BIGGER_HIDDEN_ANSWER = "Доска на экране сейчас скрыта. Чтобы вернуть её, скажите «верни доску». Читаю доску."
+_EXPLICIT_NEW_GAME_REPLACEMENT = re.compile(
+    r"^(?:(?:нет|давай(?:те)?|хочу|можно|надо|нужно) )*"
+    r"(?:(?:начать|начн?ем|начни|сыгра(?:ть|ем)|поигра(?:ть|ем)|игра(?:ть|ем)) )?"
+    r"(?:(?:нов(?:ая|ую) (?:игр[ау]|парти[яю])|новую)|"
+    r"(?:(?:эту|всю|полную) )?(?:(?:игр[ау]|парти[яю]) )?(?:заново|сначала)"
+    r"(?: (?:сыгра(?:ть|ем)|поигра(?:ть|ем)|игра(?:ть|ем)|нач(?:ать|н?ем|ни)|игру|партию))?)"
+    r"(?: (?:за (?:белых|черных)|белыми|черными|уровень \d+|[а-я0-9]+ уровень)){0,2}"
+    r"(?: пожалуйста)?$"
+)
+
+
+def _is_explicit_restart_command(text: str) -> bool:
+    core = strip_vocatives(text)
+    if re.search(r"\bне\b", core):
+        return False
+    return _EXPLICIT_NEW_GAME_REPLACEMENT.fullmatch(core) is not None
+
+
+def _clarification_stale(
+    clarification: PendingClarification | None,
+    *,
+    expired: bool,
+    puzzle_routing: bool,
+    active_scope: str | None,
+    game: GameState | None,
+    state: ConversationState,
+    route_board: chess.Board | None,
+) -> bool:
+    if clarification is None:
+        return False
+    if expired:
+        return True
+    if clarification.scope is not None:
+        if clarification.scope != active_scope:
+            return True
+    else:
+        if puzzle_routing and state.game_id is not None:
+            return True
+        if not puzzle_routing and (game is None or state.game_id != game.id or state.revision != game.revision):
+            return True
+    if clarification.candidates and route_board is not None:
+        legal_ucis = {move.uci() for move in route_board.legal_moves}
+        if any(candidate not in legal_ucis for candidate in clarification.candidates):
+            return True
+    return False
+
+
 _RETURN_FROM_PUZZLE = "return_from_puzzle"
 _SCREEN_BIGGER_NO_GAME = (
     "Я не могу развернуть доску на весь экран, но могу прочитать позицию вслух. Скажите «новая игра»."
@@ -392,7 +441,8 @@ class ConversationService:
                     owner_key,
                     initial.resume_game,  # type: ignore[arg-type]
                     request,
-                    settles_owed_reply=routed_retry is not None and routed_retry.kind is CommandKind.CONTINUE,
+                    settles_owed_reply=routed_retry is not None
+                    and routed_retry.kind in {CommandKind.CONTINUE, CommandKind.TURN_NUDGE},
                     detail=_RETURN_FROM_PUZZLE if routed_retry is not None and routed_retry.return_to_game else None,
                 )
             )
@@ -673,6 +723,17 @@ class ConversationService:
             state.pending_action is not None and state.pending_action.kind is CommandKind.CONTINUE
         )
         route_board = open_puzzle.board() if puzzle_routing and open_puzzle is not None else board
+        stale_clarification = _clarification_stale(
+            state.clarification,
+            expired=expired,
+            puzzle_routing=puzzle_routing,
+            active_scope=active_position_scope,
+            game=game,
+            state=state,
+            route_board=route_board,
+        )
+        if stale_clarification:
+            state = replace(state, clarification=None)
         routed = route(
             utterance,
             route_board,
@@ -727,6 +788,29 @@ class ConversationService:
             review_question=None,
             review_game_id=None,
         )
+        # A reply to a clarification whose board/context already changed must never
+        # silently execute as a fresh move, puzzle move, or board undo.
+        if (
+            stale_clarification
+            and not expired
+            and state.pending_action is None
+            and (
+                routed.kind
+                in {
+                    CommandKind.MOVE,
+                    CommandKind.CLARIFY,
+                    CommandKind.ILLEGAL_MOVE,
+                    CommandKind.CANCEL_CLARIFY,
+                }
+                or confirmation_answer(utterance) is not None
+                or is_ordinal_choice(routed.normalized.text)
+            )
+        ):
+            updated = self._with_game(next_state, game) if game is not None else next_state
+            return ConversationReply(
+                Speech.of("Позиция уже изменилась. Назовите ход заново."),
+                updated,
+            )
 
         if expired and (
             routed.kind
@@ -890,16 +974,15 @@ class ConversationService:
             }
             and pending_confirmation is None
         ):
-            # Explicit «новая игра» answers the resume prompt directly; a generic
-            # START phrase or inferred colour+level NEW_GAME must confirm before
-            # resigning an unfinished game that already has player moves.
-            inferred_new_game = routed.kind is CommandKind.NEW_GAME and routed.rematch is not None
-            if (
-                (routed.kind is CommandKind.START or inferred_new_game)
-                and game is not None
-                and game.status is GameStatus.ACTIVE
-                and game.last_player_move_at is not None
-            ):
+            # Only positively identified explicit restart commands answer the resume
+            # prompt directly; START, inferred colour+level, or ambiguous NEW_GAME
+            # phrasings must confirm before resigning an engaged game.
+            explicit_restart = (
+                routed.kind is CommandKind.NEW_GAME
+                and routed.rematch is None
+                and _is_explicit_restart_command(routed.normalized.text)
+            )
+            if not explicit_restart and game is not None and game.status is GameStatus.ACTIVE:
                 return ConversationReply(
                     Speech.of("Начать новую партию и закончить текущую? Скажите «да» или «нет»."),
                     replace(
@@ -1257,6 +1340,19 @@ class ConversationService:
                 self._with_game(next_state, game),
             )
         if routed.kind is CommandKind.COLOR_CHOICE and routed.rematch is not None:
+            if open_puzzle is not None:
+                puzzle_side = "белых" if open_puzzle.board().turn == chess.WHITE else "черных"
+                return await self._with_puzzle_card(
+                    owner_key,
+                    ConversationReply(
+                        Speech.of(
+                            f"Сейчас открыта задача, ход {puzzle_side}. "
+                            "Чтобы выбрать цвет для партии, скажите «вернуться к партии» или «новая игра»."
+                        ),
+                        self._with_game(next_state, game) if game is not None else next_state,
+                    ),
+                    preferences,
+                )
             # The session may have lost the game the player is in; a game found
             # server-side is still theirs and may not be ended without an answer.
             if game is None:
@@ -1524,6 +1620,8 @@ class ConversationService:
             )
         if routed.kind is CommandKind.CLARIFY:
             pending = routed.clarification or state.clarification
+            if pending is not None and active_position_scope is not None:
+                pending = replace(pending, scope=active_position_scope)
             engine_to_move = _engine_to_move(game, board)
             return ConversationReply(
                 self._clarification_speech(pending, board, engine_to_move),
@@ -1560,6 +1658,18 @@ class ConversationService:
                 )
             result = await self._games.continue_game(owner_key, game.id, request)
             return await self._turn_reply(owner_key, result, next_state, preferences)
+        if routed.kind is CommandKind.TURN_NUDGE:
+            if game.status is not GameStatus.ACTIVE:
+                body = (
+                    "Партия закончена. Скажите «новая игра» или «разбери партию»."
+                    if game.moves
+                    else "Партия закончена. Скажите «новая игра»."
+                )
+                return ConversationReply(Speech.of(body), self._with_game(next_state, game))
+            if _engine_to_move(game, board):
+                result = await self._games.continue_game(owner_key, game.id, request)
+                return await self._turn_reply(owner_key, result, next_state, preferences)
+            return ConversationReply(Speech.of(_YOUR_TURN_NUDGE), self._with_game(next_state, game))
         if routed.kind is CommandKind.MOVE and routed.move is not None:
             result = await self._games.play_move(
                 owner_key,
@@ -1737,7 +1847,11 @@ class ConversationService:
             return ConversationReply(Speech.of(text), state)
         if routed.kind is CommandKind.CLARIFY:
             pending = routed.clarification or prior.clarification
+            if pending is not None and position_scope is not None:
+                pending = replace(pending, scope=position_scope)
             return ConversationReply(self._clarification_speech(pending, board), replace(state, clarification=pending))
+        if routed.kind is CommandKind.TURN_NUDGE:
+            return ConversationReply(Speech.of("Сейчас ваш ход в задаче. Назовите ход."), state)
         if routed.kind is CommandKind.GAME_FACT:
             fact = answer_game_fact(routed.addressed or utterance, board, board.turn)
             if fact is not None:
@@ -2359,7 +2473,7 @@ class ConversationService:
                 text=f"Пешка идет на {square}. Превратить {pieces}?",
                 tts=f"Пешка идет на {spell_square(square)}. Превратить {pieces}?",
             )
-        choices = join_choices([spoken_candidate(candidate) for candidate in pending.candidates[:6]])
+        choices = join_choices([spoken_candidate(candidate, board) for candidate in pending.candidates[:6]])
         return Speech.of(f"Уточните: {choices}?")
 
     @staticmethod

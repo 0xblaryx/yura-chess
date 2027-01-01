@@ -302,8 +302,20 @@ _TRIGGER_WORDS = frozenset(
         "справке",
         "справки",
         "помощь",
+        "помощи",
         "помоги",
         "помогите",
+        "нужна",
+        "нужно",
+        "прошу",
+        "просим",
+        "попроси",
+        "попросить",
+        "попросите",
+        "попросим",
+        "давай",
+        "какую",
+        "нам",
         "пожалуйста",
         "алиса",
         "юра",
@@ -352,9 +364,15 @@ _CHESS_WORD = re.compile(r"\bшахмат\w*\b")
 _RULES_WORD = re.compile(r"\b(?:правил|основ)\w*\b")
 _HOW_TO_PLAY = re.compile(r"\bкак\b(?: \w+){0,3} \bигра\w*\b")
 _LEARN_TO_PLAY = re.compile(r"(?:\bнауч\w*\b|\bне умею\b).*\bигра\w*\b")
+_LEARN_TO_PLAY_BARE = re.compile(
+    r"^(?:(?:алиса|алис|юра|пожалуйста) )*"
+    r"(?:(?:я )?(?:совсем |вообще )?не умею играть|"
+    r"(?:научи(?:те)?|обучи(?:те)?)(?: (?:меня|нас|пожалуйста))* (?:играть|игре))$"
+)
 _CAPABILITIES_MENU = re.compile(
     r"^(?:(?:алиса|алис|юра) )?(?:а )?"
     r"(?:что ты еще (?:умеешь|можешь)(?: делать)?|"
+    r"ты умеешь играть в шахматы|"
     r"какие (?:у тебя )?(?:есть )?режимы(?: (?:игры|шахмат))?|"
     r"у тебя есть (?:какой нибудь )?режим(?: (?:игры|шахмат))?)"
     r"(?: (?:алиса|алис|юра))?$"
@@ -363,6 +381,8 @@ _CAPABILITIES_MENU = re.compile(
 
 def is_rules_request(text: str) -> bool:
     """Return whether a normalized utterance explicitly asks how chess is played."""
+    if _LEARN_TO_PLAY_BARE.fullmatch(text):
+        return True
     if _CHESS_WORD.search(text) is None:
         return False
     return bool(

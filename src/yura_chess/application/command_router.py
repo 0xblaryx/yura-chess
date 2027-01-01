@@ -55,6 +55,7 @@ class CommandKind(StrEnum):
     START = "start"
     NEW_GAME = "new_game"
     CONTINUE = "continue"
+    TURN_NUDGE = "turn_nudge"
     RESIGN = "resign"
     CLAIM_DRAW = "claim_draw"
     UNDO = "undo"
@@ -121,6 +122,7 @@ class PendingClarification:
 
     heard: str
     candidates: tuple[str, ...] = ()
+    scope: str | None = None
 
 
 class RematchColor(StrEnum):
@@ -364,8 +366,10 @@ _HELP_PATTERNS: tuple[tuple[CommandKind, re.Pattern[str]], ...] = (
             r"что ты (умеешь|можешь делать)|справка|справку|справке|как играть|"
             r"что еще ты умеешь|что ты можешь$|расскажи (?:мне )?о возможност\w*|"
             r"^(?:а )?(?:что ты еще (?:умеешь|можешь)(?: делать)?|"
+            r"(?:(?:алиса|алис|юра) )?(?:а )?ты умеешь играть в шахматы|"
             r"какие (?:у тебя )?(?:есть )?режимы(?: (?:игры|шахмат))?|"
             r"у тебя есть (?:какой нибудь )?режим(?: (?:игры|шахмат))?)$|"
+            r"^(?:(?:алиса|алис|юра) )?тренер$|"
             r"какие команды|список команд|все команды|что можно сказать|какие еще (есть )?опции|^настройки$|"
             r"^что (?:мне )?делать$|как (?:с тобой )?играть|как (?:сделать|назвать) ход"
         ),
@@ -500,6 +504,7 @@ _CONVERSATION_PATTERNS: tuple[tuple[CommandKind, re.Pattern[str]], ...] = (
         CommandKind.PAUSE,
         re.compile(
             r"^(?:подожди|погоди|пауза|секунду|минуту)(?: пожалуйста)?$|"
+            r"^я думаю$|"
             r"^я еще (?:поле|доску|фигуры) выставляю$"
         ),
     ),
@@ -518,7 +523,7 @@ _CONVERSATION_PATTERNS: tuple[tuple[CommandKind, re.Pattern[str]], ...] = (
         re.compile(r"^(?:отмена|отмени(?:те|ть)?|я передумал[а]?|я не это имел[а]? в виду|не это)$"),
     ),
     (CommandKind.WHY, re.compile(r"^почему$")),
-    (CommandKind.DONT_KNOW, re.compile(r"^(?:не знаю|не помню)$")),
+    (CommandKind.DONT_KNOW, re.compile(r"^(?:(?:я )?не знаю|не помню)$")),
 )
 
 _COLOR_VERB = r"(?:игра(?:ю|ть|ем|л[аи]?)|сыгра(?:ю|ем|ть)|бу(?:ду|дем)|хочу|хотел\w*|давай(?:те)?|можно|дай|дайте)"
@@ -539,6 +544,7 @@ _COLOR_TAIL = (
 _COLOR_CHOICE = re.compile(
     rf"\b{_COLOR_VERB}\b{_COLOR_FILLER}\s+(?P<color>бел|черн)(?:ыми|ых)\b{_COLOR_TAIL}"
     rf"|\b(?P<second>бел|черн)ыми\b{_COLOR_FILLER}\s+(?:игра|сыгра)\w*{_COLOR_TAIL}"
+    r"|^(?:(?:алиса|алис|юра) )?я за (?P<bare_color>бел|черн)ых(?: пожалуйста)?$"
 )
 # «как лучше играть белыми» and «почему я играю черными» ask a question rather than choose a side.
 _COLOR_ADVICE = re.compile(
@@ -754,7 +760,13 @@ _CONTROL_PATTERNS: tuple[tuple[CommandKind, re.Pattern[str]], ...] = (
     (
         CommandKind.NEW_GAME,
         re.compile(
-            r"нов(ая|ую) (игра|игру|партия|партию)|начн?ем заново|сначала|заново|"
+            r"нов(ая|ую) (игра|игру|партия|партию)|"
+            r"начн?ем (?:(?:эту |всю |полную )?(?:игру|партию) )?(?:заново|сначала)|"
+            r"^(?:(?:алиса|алис|юра) )?(?:давай(?:те)? |хочу |можно |надо |нужно )?"
+            r"(?:(?:сыгра(?:ть|ем)|поигра(?:ть|ем)|игра(?:ть|ем)|нач(?:ать|н?ем|ни)) )?"
+            r"(?:(?:эту|всю|полную) )?(?:(?:игр[ау]|парти[яю]) )?(?:сначала|заново)"
+            r"(?: (?:сыгра(?:ть|ем)|поигра(?:ть|ем)|игра(?:ть|ем)|нач(?:ать|н?ем|ни)|игру|партию))?"
+            r"(?: пожалуйста)?$|"
             r"^(?:(?:давай(?:те)?|хочу|можно|надо|нужно) )?(?:начать|начнем|начни) новую(?: пожалуйста)?$|"
             r"(?:хочу |буду )?(?:сыграть|играть) за (бел|черн)|"
             r"можно (?:мне )?за (бел|черн)"
@@ -805,7 +817,10 @@ _CONTROL_PATTERNS: tuple[tuple[CommandKind, re.Pattern[str]], ...] = (
             r"^давай (?:лучше )?с тобой в шахматы (?:играть|сыграем|поиграем)$|"
             r"^давай (?:лучше )?в шахматы (?:с тобой )?(?:играть|сыграем|поиграем)$|"
             r"^(?:ну )?в шахматы будем играть давайте играть в шахматы$|"
-            r"^давай начнем партию$|^давай еще в шахматы$"
+            r"^давай начнем партию$|^давай еще в шахматы$|"
+            r"^(?:(?:алиса|алис|юра) )?(?:давай(?:те)? )?(?:по)?играем в шахматы(?: пожалуйста)?$|"
+            r"^(?:(?:алиса|алис|юра) )?давай в шахматы(?: пожалуйста)?$|"
+            r"^(?:(?:алиса|алис|юра) )?(?:по)?играй со мной в шахматы(?: пожалуйста)?$"
         ),
     ),
     (
@@ -814,6 +829,13 @@ _CONTROL_PATTERNS: tuple[tuple[CommandKind, re.Pattern[str]], ...] = (
             r"^(?:алиса )?(?:(?:да|ага) )?(?:давай )?"
             r"продолж(?:ай|айте|аем|и|ите|им|ить)?(?: (?:игру|партию|последнюю партию))?(?: пожалуйста)?$|"
             r"^(?:алиса )?(?:теперь )?твой ход$|" + _RETURN_TO_GAME.pattern
+        ),
+    ),
+    (
+        CommandKind.TURN_NUDGE,
+        re.compile(
+            r"^(?:(?:алиса|алис|юра) )?(?:(?:ну|давай|теперь|сейчас) )?"
+            r"(?:ходи(?: ты| алиса| юра)?|ты ходи|ваш ход|сейчас твой ход)(?: пожалуйста)?$"
         ),
     ),
     (
@@ -847,7 +869,7 @@ _CONTROL_PATTERNS: tuple[tuple[CommandKind, re.Pattern[str]], ...] = (
             r"^(?:алиса |алис )?стоп пожалуйста$|ты меня достал\w*|"
             # A refusal that names a colour is choosing sides, not leaving.
             r"(?:закончить|закрой|останови) (навык|шахматы)|"
-            r"не хочу (?:(?:больше|сейчас|уже|пока) )?играть(?!\s+(?:бел|черн))|хватит играть|"
+            r"не хочу (?:(?:больше|сейчас|уже|пока) )?играть(?!\s+(?:за\s+)?(?:бел|черн))|хватит играть|"
             r"^(?:(?:алиса |алис |юра |нет |ну |ладно |все |хватит |давай |давайте |мы )*"
             r"(?:законч(?:им|ить|у)|заканчива(?:ем|й|йте|ть)) играть(?: на сегодня| пожалуйста)?)$|"
             r"закончим на сегодня"
@@ -991,7 +1013,17 @@ _LEAVING_NEGATED = re.compile(
     r"\bне\s+(?:\w+\s+){0,3}(?:выключ|отключ|выруб|убир|убер|закрыв|закрой|законч|заканчива|заверш|говор|прибав|убав|мен[яю]|выйд|выйти|выход|надоел|постопить|прекрати)\w*"
 )
 _START_NEGATED = re.compile(r"\bне\s+(?:\w+\s+){0,3}(?:игра|сыгра|поигра|нач(?:ина|а|н))\w*")
-_START_QUESTION = re.compile(r"^(?:а |ну )?(?:как|когда|почему|зачем)\b")
+_NEW_GAME_NEGATED = re.compile(
+    r"^(?:(?:а|ну|нет|неа|давай(?:те)?|я|только) )*(?:не\s+(?:буд\w*|хоч\w*|хотел\w*|надо|нужн\w*|начин\w*|начн\w*|"
+    r"делай\w*|запуск\w*|открыв\w*)\s+(?:\w+\s+){0,2}"
+    r"(?:нов(?:ая|ую|ой)|заново|сначала|нач(?:ина|а|н)\w*|(?:сыгра\w*|игра\w*)\s+за\s+(?:бел|черн)\w*))"
+    r"|\bне\s+(?:нов(?:ая|ую|ой)|заново|сначала)\b"
+    r"|\b(?:не\s+(?:начин\w+|начн\w+|делай\w*|запуск\w*|открыв\w*|надо|нужн\w*)|"
+    r"давай(?:те)?\s+не\s+будем\s+(?:начинать|играть|делать))\s+(?:\w+\s+){0,1}(?:нов(?:ая|ую|ой)|заново|сначала)\b"
+    r"|\bне\s+(?:хочу|хотел\w*|буду|будем)\s+(?:сыграть|играть)\s+за\s+(?:бел|черн)\w*"
+    r"|\bнов(?:ая|ую) (?:игра|игру|партия|партию) (?:\w+ )?не\b"
+)
+_START_QUESTION = re.compile(r"^(?:(?:а|ну) )?(?:как|когда|почему|зачем|можно ли|подскажи как|скажи как)\b")
 _SURRENDER_SPOKEN = re.compile(_SURRENDER)
 # Only a wish stands between the refusal and the word it refuses: «я не проиграл, но сдаюсь» resigns.
 _SURRENDER_REFUSED = re.compile(r"\bне\s+(?:(?:хочу|хочется|хотел\w*|надо|нужн\w*|буд(?:у|ем))\s+)?$")
@@ -1594,8 +1626,11 @@ def _route_once(
 
     for kind, pattern in _CONTROL_PATTERNS:
         if pattern.search(normalized.text):
-            if kind is CommandKind.START and (
-                _START_NEGATED.search(normalized.text) or _START_QUESTION.search(normalized.text)
+            text_core = strip_vocatives(normalized.text)
+            if kind is CommandKind.START and (_START_NEGATED.search(text_core) or _START_QUESTION.search(text_core)):
+                continue
+            if kind is CommandKind.NEW_GAME and (
+                _NEW_GAME_NEGATED.search(text_core) or _START_QUESTION.search(text_core)
             ):
                 continue
             if kind is CommandKind.POSITION_QUERY and _RULES_FRAME.search(normalized.text):
@@ -1664,7 +1699,7 @@ def _route_once(
         )
 
     if pending is not None:
-        answered = _answer_clarification(normalized, pending)
+        answered = _answer_clarification(normalized, pending, board)
         if answered is not None:
             return answered
 
@@ -1682,6 +1717,11 @@ def _route_once(
     corrected = _corrected_move(utterance, normalized, board, confidence_threshold)
     if corrected is not None:
         return corrected
+
+    collapsed = _collapse_repeated_piece(normalized, board)
+    if collapsed is not None:
+        resolution = resolve(collapsed, board)
+        return _from_resolution(normalized, resolution, board, confidence_threshold)
 
     if _INCOMPLETE_MOVE.fullmatch(normalized.text) or contains_multiple_moves(normalized):
         return RoutedCommand(
@@ -1822,7 +1862,7 @@ def parse_color_choice(text: str) -> RematchRequest | None:
         match = _COLOR_RETRY.search(text, refusal.end())
         if match is None:
             return None
-    stem = match.group("color") or match.groupdict().get("second")
+    stem = match.group("color") or match.groupdict().get("second") or match.groupdict().get("bare_color")
     return RematchRequest(color=RematchColor.WHITE if stem == "бел" else RematchColor.BLACK)
 
 
@@ -1841,19 +1881,184 @@ def parse_rematch(text: str) -> RematchRequest | None:
     return RematchRequest(color=color, harder=bool(_REMATCH_HARDER.search(text)))
 
 
-def _answer_clarification(normalized: Normalized, pending: PendingClarification) -> RoutedCommand | None:
-    """Handle an explicit yes/no or a named promotion piece; anything else is re-read as a fresh utterance."""
+_ORDINAL_CHOICES: dict[str, int] = {
+    "перв": 0,
+    "втор": 1,
+    "трет": 2,
+    "четверт": 3,
+    "пят": 4,
+    "шест": 5,
+}
+_ORDINAL_CHOICE = re.compile(
+    r"^(?:(?:это|выбираю|давай|сыграй|сходи|ход) )?"
+    r"(?P<ord>перв(?:ый|ая|ое|ым|ую)|втор(?:ой|ая|ое|ым|ую)|трет(?:ий|ья|ье|ьим|ью)|"
+    r"четверт(?:ый|ая|ое|ым|ую)|пят(?:ый|ая|ое|ым|ую)|шест(?:ой|ая|ое|ым|ую))"
+    r"(?: (?:вариант\w*|ход\w*))?$"
+)
+_PIECE_RE = r"(?:пешк[ауеио]?й?|кон[ьяюе]м?|слон[ауео]?м?|ладь[яюейи]|ферз[ьяюе]м?|корол[ьяюе]м?)"
+_ORIGIN_PREP_RE = r"(?:(?:с|со|от|из)(?: (?:поля|клетки))? )"
+_NARROW_BARE_PIECE = re.compile(rf"^(?:(?:ход|ходом|фигура|фигурой) )?(?P<piece>{_PIECE_RE})(?: пожалуйста)?$")
+_NARROW_ORIGIN_SELECTOR = re.compile(
+    rf"^(?:(?P<piece>{_PIECE_RE}) )?(?:{_ORIGIN_PREP_RE})?(?P<coord>[a-zа-я0-9]+(?: [a-zа-я0-9]+)?)(?: пожалуйста)?$"
+)
+_NARROW_BARE_RANK = re.compile(r"^(?:[1-8]|один|два|три|четыре|пять|шесть|семь|восемь)$")
+_PIECE_WORD: dict[str, str] = {
+    "P": "пешка",
+    "N": "конь",
+    "B": "слон",
+    "R": "ладья",
+    "Q": "ферзь",
+    "K": "король",
+}
+_FILE_WORD: dict[str, str] = {
+    "a": "эй",
+    "b": "бэ",
+    "c": "цэ",
+    "d": "дэ",
+    "e": "е",
+    "f": "эф",
+    "g": "жэ",
+    "h": "аш",
+}
+
+
+def is_ordinal_choice(text: str) -> bool:
+    """Whether `text` is a standalone spoken ordinal selection («первый», «второй вариант»)."""
+    return _ORDINAL_CHOICE.fullmatch(strip_vocatives(text)) is not None
+
+
+def _all_candidates_legal(candidates: tuple[str, ...], board: chess.Board) -> bool:
+    if not candidates:
+        return True
+    legal_ucis = {move.uci() for move in board.legal_moves}
+    return all(candidate in legal_ucis for candidate in candidates)
+
+
+def _answer_clarification(
+    normalized: Normalized, pending: PendingClarification, board: chess.Board | None = None
+) -> RoutedCommand | None:
+    """Handle yes/no, promotion choice, or narrowing of multi-candidate ambiguity."""
     if _DECLINE.match(normalized.text):
         return RoutedCommand(CommandKind.CANCEL_CLARIFY, normalized, clarification=None)
-    promoted = _answer_promotion(normalized, pending)
-    if promoted is not None:
-        return RoutedCommand(CommandKind.MOVE, normalized, move=promoted, clarification=None)
+    candidates_valid = board is None or _all_candidates_legal(pending.candidates, board)
+    if candidates_valid:
+        promoted = _answer_promotion(normalized, pending)
+        if promoted is not None:
+            return RoutedCommand(CommandKind.MOVE, normalized, move=promoted, clarification=None)
     if _AFFIRM_EXPLICIT.match(normalized.text):
         if len(pending.candidates) == 1:
+            if not candidates_valid:
+                return None
             return RoutedCommand(CommandKind.MOVE, normalized, move=pending.candidates[0], clarification=None)
         # «да» cannot pick between several candidates; keep waiting.
         return RoutedCommand(CommandKind.CLARIFY, normalized, clarification=pending)
+    if (
+        candidates_valid
+        and len(pending.candidates) >= 2
+        and promotion_choice(pending.candidates) is None
+        and board is not None
+    ):
+        narrowed = _narrow_candidates(normalized, pending, board)
+        if narrowed is not None:
+            return narrowed
     return None
+
+
+def _narrow_candidates(
+    normalized: Normalized, pending: PendingClarification, board: chess.Board
+) -> RoutedCommand | None:
+    """Narrow an open ambiguity prompt using positive word-level selector grammar or ordinals.
+
+    Every spoken word must be accounted for positively so filler words («ты ходи конем»),
+    destination prepositions («на g 1»), or dropped weak files («конь б») never narrow silently.
+    """
+    candidates = pending.candidates
+    if len(candidates) < 2:
+        return None
+    text_core = strip_vocatives(normalized.text)
+    ordinal_match = _ORDINAL_CHOICE.fullmatch(text_core)
+    if ordinal_match is not None:
+        stem = ordinal_match.group("ord")
+        idx = next((value for prefix, value in _ORDINAL_CHOICES.items() if stem.startswith(prefix)), None)
+        spoken = candidates[:6]
+        if idx is not None and idx < len(spoken):
+            return RoutedCommand(CommandKind.MOVE, normalized, move=spoken[idx], clarification=None)
+        return None
+    # Bare rank («два», «три») collides with spoken option index vs origin rank; keep asking.
+    if _NARROW_BARE_RANK.fullmatch(text_core):
+        return RoutedCommand(CommandKind.CLARIFY, normalized, clarification=pending)
+
+    piece_letter: str | None = None
+    origin_square: str | None = None
+    origin_file: str | None = None
+    origin_rank: str | None = None
+
+    bare_piece = _NARROW_BARE_PIECE.fullmatch(text_core)
+    if bare_piece is not None:
+        piece_norm = normalize(bare_piece.group("piece"))
+        if (
+            piece_norm.unknown_words
+            or len(piece_norm.signature) != 1
+            or piece_norm.signature[0].kind is not TokenKind.PIECE
+        ):
+            return None
+        piece_letter = piece_norm.signature[0].value
+    else:
+        origin_match = _NARROW_ORIGIN_SELECTOR.fullmatch(text_core)
+        if origin_match is None:
+            return None
+        piece_raw = origin_match.group("piece")
+        if piece_raw is not None:
+            piece_norm = normalize(piece_raw)
+            if (
+                piece_norm.unknown_words
+                or len(piece_norm.signature) != 1
+                or piece_norm.signature[0].kind is not TokenKind.PIECE
+            ):
+                return None
+            piece_letter = piece_norm.signature[0].value
+        coord_raw = origin_match.group("coord")
+        coord_norm = normalize(coord_raw)
+        if coord_norm.unknown_words or len(coord_norm.signature) != 1:
+            return None
+        tok = coord_norm.signature[0]
+        if tok.kind is TokenKind.SQUARE:
+            origin_square = tok.value
+            if origin_square not in {candidate[:2] for candidate in candidates}:
+                return None
+        elif tok.kind is TokenKind.FILE and " " not in coord_raw:
+            origin_file = tok.value
+        elif tok.kind is TokenKind.RANK and piece_letter is not None and " " not in coord_raw:
+            # Never split an already-recognized square like «конь с 3» (c3) into prep «с» + rank 3.
+            if any(token.kind is TokenKind.SQUARE for token in normalized.signature):
+                return None
+            origin_rank = tok.value
+        else:
+            return None
+
+    matched: list[str] = []
+    for candidate in candidates:
+        move = chess.Move.from_uci(candidate)
+        if piece_letter is not None:
+            mover = board.piece_at(move.from_square)
+            if mover is None or mover.symbol().upper() != piece_letter:
+                continue
+        if origin_square is not None and candidate[:2] != origin_square:
+            continue
+        if origin_file is not None and candidate[0] != origin_file:
+            continue
+        if origin_rank is not None and candidate[1] != origin_rank:
+            continue
+        matched.append(candidate)
+    if not matched:
+        return None
+    if len(matched) == 1:
+        return RoutedCommand(CommandKind.MOVE, normalized, move=matched[0], clarification=None)
+    return RoutedCommand(
+        CommandKind.CLARIFY,
+        normalized,
+        clarification=PendingClarification(heard=pending.heard, candidates=tuple(matched), scope=pending.scope),
+    )
 
 
 def _answer_promotion(normalized: Normalized, pending: PendingClarification) -> str | None:
@@ -1893,7 +2098,40 @@ def _complete_pending_move(
         return None
     prior_ends_with_capture = bool(prior.signature and prior.signature[-1].kind is TokenKind.CAPTURE)
     current_has_capture = any(token.kind is TokenKind.CAPTURE for token in normalized.signature)
-    combined = normalize(f"{prior.text} {normalized.text}")
+    lone_destination = (
+        current_move.destination is not None
+        and current_move.source is None
+        and current_move.piece is None
+        and current_move.source_file is None
+        and current_move.source_rank is None
+        and not current_move.capture
+        and not current_move.castle_short
+        and not current_move.castle_long
+        and not current_move.en_passant
+        and not contains_multiple_moves(normalized)
+    )
+    # When `prior` named a square that was never an own matching source piece
+    # (e.g. rejected destination «пешка е 5» or «конь е 4»), replace the square
+    # while preserving the piece and any explicit source file/rank hint.
+    replaced_rejected_dest = (
+        not constrained_continuation
+        and lone_destination
+        and prior_move.source is None
+        and prior_move.destination is not None
+        and not _prior_pins_own_source_square(board, prior_move)
+    )
+    if replaced_rejected_dest:
+        if prior_move.piece is None:
+            return None
+        parts = [_PIECE_WORD[prior_move.piece]]
+        if prior_move.source_file is not None:
+            parts.append(_FILE_WORD[prior_move.source_file])
+        if prior_move.source_rank is not None:
+            parts.append(prior_move.source_rank)
+        parts.append(normalized.text)
+        combined = normalize(" ".join(parts))
+    else:
+        combined = normalize(f"{prior.text} {normalized.text}")
     if constrained_continuation:
         # Evaluate an independently complete, non-capture-leading restatement
         # before concatenation so «слон c4 берет» -> «слон берет пешку f7» does
@@ -1946,6 +2184,27 @@ def _complete_pending_move(
     if contains_multiple_moves(combined):
         return None
     resolution = resolve(combined, board)
+    if replaced_rejected_dest:
+        # Enforce the preserved piece/file/rank constraints directly on the resolved move(s)
+        # so normalizer token drops can never silently relax an origin hint.
+        origin_constraints = replace(prior_move, source=None, destination=None)
+        if resolution.status is ResolutionStatus.RESOLVED and resolution.move is not None:
+            if not _matches_prior_constraints(
+                board, chess.Move.from_uci(resolution.move), origin_constraints, False, False
+            ):
+                resolution = MoveResolution(ResolutionStatus.UNMATCHED, recognized=resolution.recognized)
+        elif resolution.status is ResolutionStatus.AMBIGUOUS and resolution.candidates:
+            valid = tuple(
+                uci
+                for uci in resolution.candidates
+                if _matches_prior_constraints(board, chess.Move.from_uci(uci), origin_constraints, False, False)
+            )
+            if not valid:
+                resolution = MoveResolution(ResolutionStatus.UNMATCHED, recognized=resolution.recognized)
+            elif len(valid) == 1:
+                resolution = replace(resolution, status=ResolutionStatus.RESOLVED, move=valid[0], candidates=valid)
+            else:
+                resolution = replace(resolution, candidates=valid)
     if (
         resolution.status is ResolutionStatus.RESOLVED
         and resolution.move is not None
@@ -1962,7 +2221,34 @@ def _complete_pending_move(
                 candidates=resolution.candidates,
             ),
         )
+    if lone_destination and _prior_pins_piece_or_source(board, prior_move):
+        routed = _from_resolution(combined, resolution, board, confidence_threshold)
+        if routed.kind is CommandKind.UNKNOWN:
+            return RoutedCommand(CommandKind.CLARIFY, normalized, clarification=pending)
+        return replace(routed, normalized=normalized)
     return None
+
+
+def _prior_pins_own_source_square(board: chess.Board, prior_move: RecognizedMove) -> bool:
+    """Whether `prior_move`'s lone square holds the player's own (matching) piece."""
+    if prior_move.destination is None:
+        return False
+    occupant = board.piece_at(chess.parse_square(prior_move.destination))
+    if occupant is None or occupant.color != board.turn:
+        return False
+    return prior_move.piece is None or occupant.symbol().upper() == prior_move.piece
+
+
+def _prior_pins_piece_or_source(board: chess.Board, prior_move: RecognizedMove) -> bool:
+    """Whether an open partial move already named a piece or a source square."""
+    if (
+        prior_move.piece is not None
+        or prior_move.source is not None
+        or prior_move.source_file is not None
+        or prior_move.source_rank is not None
+    ):
+        return True
+    return _prior_pins_own_source_square(board, prior_move)
 
 
 def _matches_prior_constraints(
@@ -2123,6 +2409,42 @@ def _undo_count(text: str) -> int:
     value = match.group("count")
     count = int(value) if value.isdigit() else _COUNT_VALUES[value]
     return max(1, min(count, 20))
+
+
+_REPEATED_PIECE_PATTERN = re.compile(
+    rf"^(?:(?:мой ход|ход|давай) )?(?P<p1>{_PIECE_RE}) (?P<s1>[a-zа-я0-9]+(?: [a-zа-я0-9]+)?) "
+    rf"(?:(?:на|в) )?(?P<p2>{_PIECE_RE}) (?P<s2>[a-zа-я0-9]+(?: [a-zа-я0-9]+)?)(?: пожалуйста)?$"
+)
+
+
+def _collapse_repeated_piece(normalized: Normalized, board: chess.Board) -> Normalized | None:
+    """Collapse «конь g 1 конь f 3» to one move only on strict positive word match and legality."""
+    if normalized.unknown_words:
+        return None
+    match = _REPEATED_PIECE_PATTERN.fullmatch(strip_vocatives(normalized.text))
+    if match is None:
+        return None
+    p1 = normalize(match.group("p1"))
+    p2 = normalize(match.group("p2"))
+    s1 = normalize(match.group("s1"))
+    s2 = normalize(match.group("s2"))
+    if any(part.unknown_words or len(part.signature) != 1 for part in (p1, p2, s1, s2)):
+        return None
+    if p1.signature[0].kind is not TokenKind.PIECE or p2.signature[0].kind is not TokenKind.PIECE:
+        return None
+    if s1.signature[0].kind is not TokenKind.SQUARE or s2.signature[0].kind is not TokenKind.SQUARE:
+        return None
+    piece_letter = p1.signature[0].value
+    if p2.signature[0].value != piece_letter or s1.signature[0].value == s2.signature[0].value:
+        return None
+    source_sq = chess.parse_square(s1.signature[0].value)
+    dest_sq = chess.parse_square(s2.signature[0].value)
+    mover = board.piece_at(source_sq)
+    if mover is None or mover.color != board.turn or mover.symbol().upper() != piece_letter:
+        return None
+    if chess.Move(source_sq, dest_sq) not in board.legal_moves:
+        return None
+    return replace(normalized, signature=(p1.signature[0], s1.signature[0], s2.signature[0]))
 
 
 def contains_multiple_moves(normalized: Normalized) -> bool:

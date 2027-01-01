@@ -531,11 +531,13 @@ def _conversation_state(payload: AliceRequest, salt: SecretStr | None = None) ->
         heard = clarification_raw.get("heard")
         candidates = clarification_raw.get("candidates", [])
         if isinstance(heard, str) and isinstance(candidates, list):
+            scope_raw = clarification_raw.get("scope")
             # Every candidate is a move phrase this skill produced; anything
             # else in the client state is foreign input and is not carried on.
             clarification = PendingClarification(
                 heard[:255],
                 tuple(item[:64] for item in candidates[:16] if isinstance(item, str)),
+                scope=scope_raw[:64] if isinstance(scope_raw, str) and scope_raw else None,
             )
     pending_action = (
         _pending_action(raw.get("pending_action"), payload, salt)
@@ -612,6 +614,7 @@ def _session_state_update(
         ClarificationState(
             heard=state.clarification.heard[:255],
             candidates=[candidate[:64] for candidate in state.clarification.candidates[:16]],
+            scope=state.clarification.scope[:64] if state.clarification.scope else None,
         )
         if state.clarification is not None
         else None

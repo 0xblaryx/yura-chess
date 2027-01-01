@@ -12,7 +12,7 @@ import pytest
 
 from yura_chess.adapters.alice.models import TEXT_LIMIT, TTS_LIMIT
 from yura_chess.domain.preferences import PauseStyle
-from yura_chess.presentation.help_speech import SKILL_INTRO, HelpMode, answer_help, navigate
+from yura_chess.presentation.help_speech import SKILL_INTRO, HelpMode, HelpTopic, answer_help, navigate
 from yura_chess.presentation.move_speech import add_pauses
 
 
@@ -219,6 +219,12 @@ def test_help_menu_and_puzzle_pages_keep_last_reply_inside_alice_state_limit(mod
         "какие у тебя есть режимы",
         "какие у тебя есть режимы юра",
         "у тебя есть какой нибудь режим шахмат",
+        "ты умеешь играть в шахматы",
+        "нужна помощь",
+        "мне нужна помощь",
+        "попросите помощь",
+        "прошу помощи",
+        "давай помощь",
     ],
 )
 def test_capability_and_mode_questions_open_help_menu_instead_of_unknown_topic(utterance: str) -> None:
@@ -227,3 +233,13 @@ def test_capability_and_mode_questions_open_help_menu_instead_of_unknown_topic(u
     assert answer.state is not None
     assert answer.state.topic is None
     assert "Такого раздела" not in answer.speech.text
+
+
+def test_bare_i_cannot_play_opens_rules_and_unknown_topic_remains_unknown() -> None:
+    rules = answer_help("я не умею играть", HelpMode.GAME)
+    assert rules.state is not None
+    assert rules.state.topic is HelpTopic.RULES
+    assert "Такого раздела" not in rules.speech.text
+
+    unknown = answer_help("помощь про часы", HelpMode.GAME)
+    assert "Такого раздела в справке нет" in unknown.speech.text

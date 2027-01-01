@@ -137,6 +137,7 @@ class GameStateUpdate(_AliceModel):
 class ClarificationState(_AliceModel):
     heard: str = Field(max_length=255)
     candidates: list[Annotated[str, Field(max_length=64)]] = Field(default_factory=list, max_length=16)
+    scope: str | None = Field(default=None, max_length=64)
 
 
 class RematchState(_AliceModel):

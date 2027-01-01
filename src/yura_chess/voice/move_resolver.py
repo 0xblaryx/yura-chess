@@ -165,6 +165,18 @@ def _has_destination_rank(signature: Signature) -> bool:
     return any(token.kind is TokenKind.DESTINATION_RANK for token in signature)
 
 
+def _has_trailing_distinct_rank(signature: Signature) -> bool:
+    """A bare rank after the final square that differs from its rank is not an echo."""
+    last_square_idx = -1
+    for index, token in enumerate(signature):
+        if token.kind is TokenKind.SQUARE:
+            last_square_idx = index
+    if last_square_idx < 0:
+        return False
+    last_rank = signature[last_square_idx].value[1]
+    return any(token.kind is TokenKind.RANK and token.value != last_rank for token in signature[last_square_idx + 1 :])
+
+
 def _moving_piece(board: chess.Board, move_uci: str) -> str | None:
     piece = board.piece_at(chess.parse_square(move_uci[:2]))
     return piece.symbol().upper() if piece is not None else None
@@ -227,8 +239,9 @@ def _focused_signatures(signature: Signature) -> tuple[Signature, ...]:
 
     # Once ASR has swallowed a destination file, a slice that stops anywhere
     # before the end would replay the source square as the destination, or drop
-    # the capture the speaker claimed after the rank.
-    whole_only = _has_destination_rank(signature)
+    # the capture the speaker claimed after the rank. A trailing rank distinct
+    # from the final square's rank («пешка f 4 5») is likewise not an echo.
+    whole_only = _has_destination_rank(signature) or _has_trailing_distinct_rank(signature)
     focused: list[Signature] = []
     for start in range(len(signature)):
         for end in range(start + 2, min(len(signature), start + 6) + 1):
