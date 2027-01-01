@@ -36,7 +36,6 @@ from yura_chess.application.command_router import (
     parse_color_choice,
     parse_level_value,
     route,
-    strip_vocatives,
 )
 from yura_chess.application.game_service import (
     GameService,
@@ -99,7 +98,7 @@ from yura_chess.storage.transcript_repository import TranscriptRepository
 from yura_chess.storage.usage_repository import UsageRepository
 from yura_chess.storage.usage_repository import request_key as usage_request_key
 from yura_chess.voice.move_resolver import promotion_choice, recognize
-from yura_chess.voice.normalizer import normalize
+from yura_chess.voice.normalizer import normalize, strip_vocatives
 from yura_chess.voice.types import RecognizedMove
 
 MAX_SKILL_LEVEL = MAX_LEVEL
@@ -806,10 +805,10 @@ class ConversationService:
                 or is_ordinal_choice(routed.normalized.text)
             )
         ):
-            updated = self._with_game(next_state, game) if game is not None else next_state
+            stale_state = self._with_game(next_state, game) if game is not None else next_state
             return ConversationReply(
                 Speech.of("Позиция уже изменилась. Назовите ход заново."),
-                updated,
+                stale_state,
             )
 
         if expired and (
