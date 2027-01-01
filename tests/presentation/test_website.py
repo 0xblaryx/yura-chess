@@ -246,3 +246,41 @@ def test_voice_guides_preserve_truth_invariants_for_pgn_hints_and_pauses() -> No
     assert "скорость речи Алисы при этом не меняется" in " ".join(website.ACCESSIBILITY_PAGE_HTML.split())
     assert "скорость речи Алисы не меняется" in " ".join(website.COMMANDS_PAGE_HTML.split())
     assert ".stats-summary-link:hover" in website.SITE_CSS
+
+
+def test_site_command_examples_route_and_describe_side_by_side_position_reading() -> None:
+    import chess
+
+    from yura_chess.application.command_router import CommandKind, route
+    from yura_chess.presentation.help_speech import HelpMode, bare_topic
+
+    sample_boards = (
+        chess.Board(),
+        chess.Board("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1"),
+        chess.Board("4k3/7p/8/8/8/8/2B5/4K3 w - - 0 1"),
+    )
+    pages = (
+        website.LANDING_PAGE_HTML,
+        website.HOW_TO_PLAY_PAGE_HTML,
+        website.COMMANDS_PAGE_HTML,
+        website.COACH_PAGE_HTML,
+        website.PUZZLES_PAGE_HTML,
+        website.ACCESSIBILITY_PAGE_HTML,
+        website.BLINDFOLD_PAGE_HTML,
+    )
+    for html in pages:
+        assert "по две занятые горизонтали" not in html
+        assert "читает доску по горизонталям" not in html
+        for phrase in re.findall(r"<code>«([^»]+)»</code>", html):
+            if phrase in {"да", "нет"}:
+                continue
+            if bare_topic(phrase, HelpMode.GAME) is not None:
+                continue
+            kinds = {route(phrase, b).kind for b in sample_boards}
+            assert kinds - {CommandKind.UNKNOWN, CommandKind.CLARIFY, CommandKind.ILLEGAL_MOVE}, phrase
+
+    for html in (website.HOW_TO_PLAY_PAGE_HTML, website.COMMANDS_PAGE_HTML, website.ACCESSIBILITY_PAGE_HTML):
+        assert "фигуры по сторонам" in html
+        assert "<code>«фигуры соперника»</code>" in html
+    assert "<code>«всю доску»</code>" in website.COMMANDS_PAGE_HTML
+    assert "<code>«всю доску»</code>" in website.ACCESSIBILITY_PAGE_HTML

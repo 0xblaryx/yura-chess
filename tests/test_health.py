@@ -367,7 +367,7 @@ _COMMANDS_CATALOGUE_SECTIONS = (
     "Справка голосом",
     "Отзывы о навыке",
 )
-_COMMANDS_CATALOGUE_ITEM_COUNT = 48
+_COMMANDS_CATALOGUE_ITEM_COUNT = 51
 
 
 def test_commands_h1_matches_structured_data_and_keeps_the_full_list(offline_settings: Settings) -> None:
