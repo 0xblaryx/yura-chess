@@ -62,12 +62,21 @@ class Settings(BaseSettings):
     alice_sound_success: str = "alice-sounds-game-win-1.opus"
     # Whatever is left of the 4.5 s budget after speech; an upload never gets more.
     image_upload_timeout_seconds: float = Field(default=1.0, gt=0.0, le=2.0)
-    board_image_ttl_days: int = Field(default=7, ge=1)
-    board_image_cache_limit: int = Field(default=2000, ge=1)
-    board_image_cache_burst: int = Field(default=500, ge=0)
+    # HTTP read timeout for the upload thread so slow Dialogs replies still persist to cache.
+    image_upload_http_timeout_seconds: float = Field(default=5.0, gt=0.0, le=15.0)
+    board_image_ttl_days: int = Field(default=2, ge=1)
+    board_image_cache_limit: int = Field(default=1000, ge=1)
+    board_image_cache_burst: int = Field(default=200, ge=0)
     board_image_cleanup_batch_size: int = Field(default=50, ge=1)
     board_image_cleanup_grace_seconds: int = Field(default=300, ge=0)
     board_image_quota_stop_ratio: float = Field(default=0.8, gt=0.0, lt=1.0)
+    # Opt-in remote orphan reconciliation for skills whose Dialogs `/images` inventory
+    # is dedicated to generated board PNGs (plus any explicit protected static IDs).
+    board_image_reconcile_remote: bool = False
+    board_image_protected_ids: str = ""
+    board_image_orphan_grace_hours: int = Field(default=24, ge=1)
+    board_image_reconcile_batch_size: int = Field(default=25, ge=1)
+    board_image_reconcile_budget_seconds: float = Field(default=10.0, gt=0.0, le=30.0)
     asr_transcript_retention_days: int = Field(default=30, ge=1, le=30)
     asr_transcript_text_limit: int = Field(default=255, ge=16, le=255)
     request_replay_retention_days: int = Field(default=7, ge=1)

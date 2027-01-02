@@ -104,8 +104,14 @@ Secrets that exist only on Firebat and never in git:
   rendered in memory and never written to disk.
 - Dialogs board images use a bounded TTL/LRU cache. Maintenance deletes the
   remote Yandex resource before forgetting its MariaDB mapping, retries failed
-  deletions on the next pass, and blocks new uploads above the configured quota
+  deletions on the next pass, protects retained replay card IDs, multi-mapped
+  IDs, and any configured static allowlist (`YURA_CHESS_BOARD_IMAGE_PROTECTED_IDS`,
+  comma-separated exact IDs), and blocks new uploads above the configured quota
   threshold or hard cache ceiling. An evicted position is regenerated on demand.
+  Opt-in remote orphan reconciliation (`YURA_CHESS_BOARD_IMAGE_RECONCILE_REMOTE=true`)
+  is destructive on unmapped skill images older than `YURA_CHESS_BOARD_IMAGE_ORPHAN_GRACE_HOURS`;
+  enable it only when the skill's Dialogs `/images` inventory is exclusively owned by
+  this deployment (no shared environments or unlisted console uploads).
 - CPU and memory limits and `restart: unless-stopped` are set per service.
 - Logs use the `json-file` driver capped at 10 MB × 5 files per service.
 - Aggregate usage survives log rotation in `usage_users`, `usage_requests`, and `usage_puzzle_plays`.

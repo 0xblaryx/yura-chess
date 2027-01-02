@@ -138,18 +138,21 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 async def _maintenance_loop(app: FastAPI) -> None:
     while True:
+        await asyncio.sleep(app.state.settings.maintenance_interval_seconds)
         try:
             precomputed = await anyio.to_thread.run_sync(
-                _purge_retained_data, app, limiter=database_thread_limiter(app.state.session_factory)
+                lambda: _purge_retained_data(app, reconcile_remote_images=True),
+                limiter=database_thread_limiter(app.state.session_factory),
             )
             if precomputed:
                 app.state.dashboard_precomputed = precomputed
         except Exception:  # noqa: BLE001 - maintenance failure must not stop games
             logger.exception("maintenance failed")
-        await asyncio.sleep(app.state.settings.maintenance_interval_seconds)
 
 
-def _purge_retained_data(app: FastAPI) -> dict[tuple[DashboardSource, ChartPeriod], DashboardSnapshot]:
+def _purge_retained_data(
+    app: FastAPI, *, reconcile_remote_images: bool = False
+) -> dict[tuple[DashboardSource, ChartPeriod], DashboardSnapshot]:
     now = datetime.now(UTC).replace(tzinfo=None)
     precomputed: dict[tuple[DashboardSource, ChartPeriod], DashboardSnapshot] = {}
     with session_scope(app.state.session_factory) as session:
@@ -167,6 +170,8 @@ def _purge_retained_data(app: FastAPI) -> dict[tuple[DashboardSource, ChartPerio
                 precomputed["real", period] = usage.dashboard("real", period=period)
             app.state.dashboard_warm_day = reporting_day
     app.state.board_images.maintain_cache()
+    if reconcile_remote_images:
+        app.state.board_images.reconcile_remote_orphans()
     return precomputed
 
 

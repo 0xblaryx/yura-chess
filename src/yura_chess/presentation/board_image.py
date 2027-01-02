@@ -17,7 +17,7 @@ from PIL import Image, ImageDraw, ImageFont
 from yura_chess.domain.game import PlayerColor
 
 POSITION_HASH_LENGTH = 64
-RENDER_VERSION = 3
+RENDER_VERSION = 4
 SQUARE_PIXELS = 58
 BORDER_PIXELS = 12
 BOARD_PIXELS = SQUARE_PIXELS * 8 + BORDER_PIXELS * 2
@@ -65,8 +65,9 @@ def render_png(board: chess.Board, orientation: PlayerColor, last_move_uci: str 
     _draw_coordinates(canvas, orientation)
     image = Image.new("RGB", (CARD_WIDTH, CARD_HEIGHT), _BORDER)
     image.paste(board_image, ((CARD_WIDTH - BOARD_PIXELS) // 2, (CARD_HEIGHT - BOARD_PIXELS) // 2))
+    palette_image = image.convert("P", palette=Image.Palette.ADAPTIVE, colors=64)
     buffer = BytesIO()
-    image.save(buffer, format="PNG", optimize=True)
+    palette_image.save(buffer, format="PNG", optimize=True)
     return buffer.getvalue()
 
 
