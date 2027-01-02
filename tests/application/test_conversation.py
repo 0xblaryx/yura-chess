@@ -111,8 +111,8 @@ def subject(session_factory: sessionmaker[Session], settings: Settings) -> Conve
         ("help", "Скажите «дальше», чтобы продолжить справку, или «закрой справку»."),
         ("review", "Скажите «дальше», чтобы продолжить разбор, или «выйти из разбора»."),
         ("clarification", "Уточните ход: скажите, какой фигурой и куда пойти."),
-        ("confirmation", "Скажите «да» или «нет»."),
-        ("confirmation_with_help", "Скажите «да» или «нет»."),
+        ("confirmation", "Вы действительно сдаетесь? Скажите «да» или «нет»."),
+        ("confirmation_with_help", "Вы действительно сдаетесь? Скажите «да» или «нет»."),
     ],
 )
 async def test_skill_launch_preserves_the_current_context_and_replays_without_mutation(
@@ -194,7 +194,7 @@ async def test_skill_launch_preserves_the_current_context_and_replays_without_mu
         ("unplayed", "Вы еще не ходили. Назовите ход."),
         ("puzzle", "Скажите «выйти из задач», чтобы вернуться к партии."),
         ("clarification", "Скажите «отмена», чтобы отменить неоконченный ход."),
-        ("confirmation", "Скажите «да» или «нет»."),
+        ("confirmation", "Вы действительно сдаетесь? Скажите «да» или «нет»."),
     ],
 )
 async def test_back_names_explicit_choices_and_replays_without_mutation(
@@ -1189,7 +1189,7 @@ async def test_start_like_phrase_never_confirms_resignation(
 
     refused = await conversation.handle(OWNER, "поехали", context(3), asked.state)
 
-    assert refused.speech.text == "Скажите «да» или «нет»."
+    assert refused.speech.text == "Вы действительно сдаетесь? Скажите «да» или «нет»."
     with session_scope(session_factory) as session:
         game = GameRepository(session).load(started.state.game_id or "", OWNER)
     assert game.status is GameStatus.ACTIVE
@@ -1711,7 +1711,7 @@ async def test_puzzle_resume_accepts_continue_and_solution_confirm_checks_revisi
 
     prompted_game = await conversation.handle(OWNER, "", context(10, new=True), ConversationState())
     not_resumed = await conversation.handle(OWNER, "продолжить партию", context(11), prompted_game.state)
-    assert not_resumed.speech.text == "Скажите «да» или «нет»."
+    assert not_resumed.speech.text == "Продолжить задачу? Скажите «да» или «нет»."
 
     # Revision mismatch on same puzzle_id rejects stale SOLUTION confirmation.
     open_now = await PuzzleService(session_factory).find_open(OWNER)
@@ -2237,7 +2237,7 @@ async def test_going_back_during_a_pending_confirmation_asks_for_that_answer(
 
     backed = await conversation.handle(OWNER, "вернись", context(3), asked.state)
 
-    assert backed.speech.text == "Скажите «да» или «нет»."
+    assert backed.speech.text == "Вы действительно сдаетесь? Скажите «да» или «нет»."
 
 
 async def test_going_back_with_an_open_move_clarification_names_the_cancel_command(
@@ -2315,7 +2315,7 @@ async def test_ambiguous_turn_during_a_pending_confirmation_asks_for_that_answer
 
     reply = await conversation.handle(OWNER, "ход", context(3), asked.state)
 
-    assert reply.speech.text == "Скажите «да» или «нет»."
+    assert reply.speech.text == "Вы действительно сдаетесь? Скажите «да» или «нет»."
 
 
 async def test_ambiguous_turn_while_solving_a_puzzle_gives_the_puzzle_instruction(
@@ -4432,7 +4432,7 @@ async def test_addressed_hod_nazad_preserves_a_pending_confirmation_without_read
 
     reply = await conversation.handle(OWNER, "Алиса, ход назад", context(4), asked.state)
 
-    assert reply.speech.text == "Скажите «да» или «нет»."
+    assert reply.speech.text == "Вы действительно сдаетесь? Скажите «да» или «нет»."
     assert reply.state.pending_action == asked.state.pending_action
     with session_scope(session_factory) as session:
         after = GameRepository(session).load(started.state.game_id or "", OWNER)
@@ -4946,3 +4946,81 @@ async def test_spoken_claim_draw_refuses_when_unavailable_and_grants_threefold(
     assert "Троекратное повторение позиции. Ничья." in granted.speech.text
     with session_scope(session_factory) as session:
         assert GameRepository(session).load(game_id, OWNER).status is GameStatus.FINISHED
+
+
+async def test_pending_confirmation_reprompt_restates_action_and_preserves_yes_no(
+    session_factory: sessionmaker[Session],
+    offline_settings: Settings,
+) -> None:
+    conversation = subject(session_factory, offline_settings)
+    started = await conversation.handle(OWNER, "новая игра", context(1))
+
+    # History question with a legal trailing coordinate on a fresh board never mutates the game.
+    with session_scope(session_factory) as session:
+        before = GameRepository(session).load(started.state.game_id or "", OWNER)
+    assert before.moves == ()
+    hist_reply = await conversation.handle(OWNER, "какие ходы были сделаны после e2 e4", context(2), started.state)
+    assert hist_reply.turn is None
+    with session_scope(session_factory) as session:
+        after = GameRepository(session).load(started.state.game_id or "", OWNER)
+    assert (after.moves, after.revision) == (before.moves, before.revision)
+
+    played = await conversation.handle(OWNER, "пешка е два е четыре", context(3), started.state)
+
+    reopened = await conversation.handle(OWNER, "", context(4, new=True), ConversationState())
+    confused = await conversation.handle(OWNER, "что да или нет", context(5), reopened.state)
+    assert confused.speech.text == "Продолжить партию? Скажите «да» или «нет»."
+    assert confused.state.pending_action == reopened.state.pending_action
+
+    declined = await conversation.handle(OWNER, "нет", context(6), confused.state)
+    assert declined.state.pending_action is None
+
+    new_game_prompt = await conversation.handle(OWNER, "новая игра", context(7), played.state)
+    new_game_reprompt = await conversation.handle(OWNER, "что да или нет", context(8), new_game_prompt.state)
+    assert new_game_reprompt.speech.text == "Начать новую партию и закончить текущую? Скажите «да» или «нет»."
+    assert new_game_reprompt.state.pending_action == new_game_prompt.state.pending_action
+
+    # Daily puzzle confirmations keep their scoring/streak consequences on reprompt.
+    daily_retry_state = replace(
+        played.state,
+        pending_action=PendingAction(
+            CommandKind.PUZZLE,
+            "задача дня",
+            puzzle_action=PendingPuzzleAction(PuzzleQuestion.DAILY, "20261223:001", 1),
+        ),
+    )
+    daily_retry_reprompt = await conversation.handle(OWNER, "что да или нет", context(9), daily_retry_state)
+    assert "без зачёта" in daily_retry_reprompt.speech.text
+    assert daily_retry_reprompt.speech.text.endswith("Скажите «да» или «нет».")
+
+    daily_hint_state = replace(
+        played.state,
+        pending_action=PendingAction(
+            CommandKind.PUZZLE,
+            "подсказка",
+            puzzle_action=PendingPuzzleAction(PuzzleQuestion.HINT, "20261223:001", 1),
+        ),
+    )
+    daily_hint_reprompt = await conversation.handle(OWNER, "что да или нет", context(10), daily_hint_state)
+    assert "не засчитается" in daily_hint_reprompt.speech.text and "серия" in daily_hint_reprompt.speech.text
+    assert daily_hint_reprompt.speech.text.endswith("Скажите «да» или «нет».")
+
+
+async def test_conversation_recovers_from_misheard_capture_clarification_in_one_turn(
+    session_factory: sessionmaker[Session],
+    offline_settings: Settings,
+) -> None:
+    conversation = ConversationService(session_factory, FakeEngine(), offline_settings)
+    with session_scope(session_factory) as session:
+        game = GameRepository(session).create_game(
+            OWNER, PlayerColor.WHITE, initial_fen="4k3/8/8/8/8/2rK4/1P6/8 w - - 0 1"
+        )
+    state = ConversationState(game_id=game.id, revision=game.revision)
+
+    misheard = await conversation.handle(OWNER, "мой ход конь d 3 берет ладью на c 3", context(1), state)
+    assert misheard.state.clarification is not None
+
+    recovered = await conversation.handle(OWNER, "король d 3 берет ладью на c 3", context(2), misheard.state)
+    assert recovered.turn is not None
+    assert recovered.turn.player_move == "d3c3"
+    assert recovered.state.clarification is None

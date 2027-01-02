@@ -1093,7 +1093,7 @@ class ConversationService:
                 else pending_confirmation
             )
             if confirmation is None:
-                return ConversationReply(Speech.of("Скажите «да» или «нет»."), next_state)
+                return ConversationReply(Speech.of(_pending_action_reprompt(pending_action)), next_state)
             confirmed = pending_action
             next_state = replace(next_state, pending_action=None)
             if not confirmation:
@@ -2695,7 +2695,7 @@ def _conversational_reply(
         return Speech.of("Как показать доску: за белых или за черных?")
 
     if pending_action is not None:
-        expectation = "Скажите «да» или «нет»."
+        expectation = _pending_action_reprompt(pending_action)
     elif solving_puzzle:
         expectation = "Назовите ход, скажите «подскажи» или «покажи решение»."
     elif game is not None and game.status is GameStatus.ACTIVE:
@@ -2871,6 +2871,48 @@ def _engine_sound(result: TurnResult) -> SoundEvent | None:
     if result.outcome is not None and result.outcome.end is GameEnd.CHECKMATE:
         return SoundEvent.CHECKMATE
     return SoundEvent.CHECK if chess.Board(result.fen).is_check() else SoundEvent.MOVE
+
+
+def _pending_action_reprompt(pending_action: PendingAction) -> str:
+    """Restate what a pending yes/no confirmation is asking about."""
+    if pending_action.kind is CommandKind.CONTINUE:
+        return "Продолжить партию? Скажите «да» или «нет»."
+    if pending_action.kind is CommandKind.NEW_GAME:
+        return "Начать новую партию и закончить текущую? Скажите «да» или «нет»."
+    if pending_action.kind is CommandKind.RESIGN:
+        return "Вы действительно сдаетесь? Скажите «да» или «нет»."
+    if pending_action.kind is CommandKind.EXIT_CONFIRM:
+        return "Выйти из навыка? Скажите «да» или «нет»."
+    if pending_action.kind is CommandKind.REMATCH:
+        rematch = pending_action.rematch
+        if rematch is not None and rematch.color is RematchColor.WHITE:
+            return "Закончить эту и начать новую за белых? Скажите «да» или «нет»."
+        if rematch is not None and rematch.color is RematchColor.BLACK:
+            return "Закончить эту и начать новую за черных? Скажите «да» или «нет»."
+        return "Текущая партия еще идет. Начать новую? Скажите «да» или «нет»."
+    if pending_action.kind is CommandKind.TRAINING:
+        return "Включить режим тренера с подсказками? Скажите «да» или «нет»."
+    if pending_action.kind is CommandKind.REVIEW:
+        return "Сыграть эту позицию заново в режиме тренера? Скажите «да» или «нет»."
+    if pending_action.kind is CommandKind.PUZZLE:
+        puzzle_action = pending_action.puzzle_action
+        if puzzle_action is None:
+            return "Продолжить задачу? Скажите «да» или «нет»."
+        is_daily = ":" in puzzle_action.puzzle_id
+        if puzzle_action.question is PuzzleQuestion.DAILY:
+            return "Повторить задачу дня без зачёта? Скажите «да» или «нет»."
+        if puzzle_action.question is PuzzleQuestion.HINT:
+            if is_daily:
+                return "С подсказкой день не засчитается и серия прервётся. Подсказать? Скажите «да» или «нет»."
+            return "Показать подсказку к задаче? Скажите «да» или «нет»."
+        if puzzle_action.question is PuzzleQuestion.SOLUTION:
+            if is_daily:
+                return (
+                    "Если покажу ответ, день не засчитается и серия прервётся. "
+                    "Показать решение? Скажите «да» или «нет»."
+                )
+            return "Показать решение задачи? Скажите «да» или «нет»."
+    return "Скажите «да» или «нет»."
 
 
 def _color_switch_question(game: GameState, requested: PlayerColor) -> str:

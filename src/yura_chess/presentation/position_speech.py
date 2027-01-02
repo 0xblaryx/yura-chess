@@ -200,6 +200,7 @@ LAST_MOVE = re.compile(
     r"(?:повтори|напомни|назови)(?: еще раз)? (?:последний свой|предыдущий свой|предыдущий) ход|"
     r"^еще раз назови ход$|твой последний ход"
 )
+HISTORY_MOVES_QUERY = re.compile(r"^(?:а )?какие ходы (?:уже )?(?:были )?(?:сделаны|сыграны)$")
 MULTIPLE_MOVES = re.compile(r"^(?:повтори(?:ть|т|л)?|напомни|назови)(?: еще раз)? (?:последние |предыдущие )?ходы$")
 _OPPONENT_MOVE_QUERY = OPPONENT_MOVE_QUERY
 MATE_STATUS = re.compile(
@@ -439,7 +440,11 @@ def answer_position_query(
         if player is not None:
             return PositionAnswer(PositionQuery.HISTORY, describe_historical_move(board, 1, player))
         return PositionAnswer(PositionQuery.LAST_MOVE, describe_last_move(board))
-    if MULTIPLE_MOVES.search(normalized.text):
+    if (
+        MULTIPLE_MOVES.search(stripped)
+        or MULTIPLE_MOVES.search(normalized.text)
+        or HISTORY_MOVES_QUERY.fullmatch(stripped) is not None
+    ):
         return PositionAnswer(
             PositionQuery.MOVE_SCOPE,
             Speech.of("Уточните: повторить последний ход или продиктовать всю партию?"),

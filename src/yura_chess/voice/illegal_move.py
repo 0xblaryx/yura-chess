@@ -198,7 +198,7 @@ def _explain_pseudo_legal(recognized: RecognizedMove, board: chess.Board, move: 
                 source=_name(move.from_square),
                 destination=destination,
             )
-    if recognized.promotion:
+    if recognized.promotion and move.promotion is None:
         return Explanation(
             IllegalReason.PROMOTION,
             "Превратить пешку можно только на последней горизонтали.",

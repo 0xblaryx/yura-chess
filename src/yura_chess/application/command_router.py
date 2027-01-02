@@ -27,6 +27,7 @@ from yura_chess.presentation.help_speech import is_rules_request
 from yura_chess.presentation.position_speech import (
     CHECK,
     HISTORY_AGO,
+    HISTORY_MOVES_QUERY,
     LAST_MOVE,
     MATE_STATUS,
     MULTIPLE_MOVES,
@@ -41,6 +42,7 @@ from yura_chess.voice.move_resolver import promotion_choice, recognize, resolve
 from yura_chess.voice.normalizer import (
     MAX_UTTERANCE_LENGTH,
     VOCATIVES,
+    has_instrumental_attacker,
     normalize,
     parse_promotion_answer,
     strip_vocative_once,
@@ -961,7 +963,18 @@ _POSITION_QUERY_REFUSED = re.compile(
     r"\bне (?:говори|скажи|называй|показывай|читай|прочитай)\b|"
     r"\bпод боем\b|\bатакован\w*\b|\bпод удар\w*\b|\bзащищен\w*\b"
 )
-_MOVE_QUESTION_FRAME = re.compile(r"\b(?:можно ли|может ли|могу ли|можем ли|что такое)\b")
+_MOVE_QUESTION_FRAME = re.compile(
+    r"\b(?:можно ли|может ли|могу ли|можем ли|что такое)\b|^(?:(?:а|ну) )?(?:почему|зачем|если)\b"
+)
+# Capture utterances (including split-turn continuations that inherit capture)
+# with question, hypothetical, modal, refusal, prohibition, or alternative
+# markers anywhere in the phrase never execute as a move.
+_CAPTURE_NON_COMMAND = re.compile(
+    r"\b(?:как|почему|зачем|если|разве|неужели|ли|"
+    r"можно|нельзя|может|могу|можем|можешь|сможет|смогу|сможем|сможешь|"
+    r"должен|должна|нужно|надо|стоит|или)\b|"
+    r"\bне\s+(?:хочу|хотел\w*|буду|будем|надо|нужно|могу|может|можем|смогу|сможет|сможем|стоит|сме\w*|буд\w*|давай\w*)\b"
+)
 _INCOMPLETE_MOVE = re.compile(r"^(мой ход|я хожу|я буду ходить|сделать ход|сделай ход|хочу сделать ход)$")
 _MOVE_SEQUENCE = re.compile(r"\b(?:потом|затем|после этого)\b")
 # Words that retract what was just said. They are read off the raw utterance
@@ -1623,6 +1636,8 @@ def _route_once(
     review = parse_review(normalized.text)
     if review is not None:
         return RoutedCommand(CommandKind.REVIEW, normalized, review=review, clarification=None)
+    if HISTORY_MOVES_QUERY.fullmatch(strip_vocatives(normalized.text)):
+        return RoutedCommand(CommandKind.POSITION_QUERY, normalized, clarification=None)
     training = parse_training(normalized.text)
     if training is not None:
         return RoutedCommand(CommandKind.TRAINING, normalized, training=training, clarification=None)
@@ -1715,7 +1730,11 @@ def _route_once(
         if answered is not None:
             return answered
 
-    if _MOVE_QUESTION_FRAME.search(normalized.text):
+    stripped_question = strip_vocatives(normalized.text)
+    if _MOVE_QUESTION_FRAME.search(stripped_question) or (
+        any(token.kind is TokenKind.CAPTURE for token in normalized.signature)
+        and _CAPTURE_NON_COMMAND.search(stripped_question)
+    ):
         return RoutedCommand(CommandKind.UNKNOWN, normalized)
 
     if board is None:
@@ -1730,7 +1749,9 @@ def _route_once(
     if corrected is not None:
         return corrected
 
-    collapsed = _collapse_repeated_piece(normalized, board)
+    collapsed = _collapse_repeated_piece(normalized, board) or (
+        _collapse_repeated_square(normalized, board) if pending is None else None
+    )
     if collapsed is not None:
         resolution = resolve(collapsed, board)
         return _from_resolution(normalized, resolution, board, confidence_threshold)
@@ -2101,6 +2122,51 @@ def _complete_pending_move(
     prior_has_capture = any(token.kind is TokenKind.CAPTURE for token in prior.signature)
     prior_has_ep = any(token.kind is TokenKind.EN_PASSANT for token in prior.signature)
     constrained_continuation = bool(starts_with_capture or prior_has_capture or prior_has_ep)
+    if constrained_continuation:
+        if _CAPTURE_NON_COMMAND.search(strip_vocatives(normalized.text)):
+            return RoutedCommand(CommandKind.UNKNOWN, normalized)
+        # A fresh non-capture-leading move with explicit coordinates (or a different
+        # piece after a failed full two-square attempt) replaces a failed full capture
+        # instead of trapping the player forever.
+        prior_failed_full = prior_move.source is not None and prior_move.destination is not None
+        # Strictly an unanchored leading verb + accusative victim («съесть ладью»),
+        # never an attacker-bearing fragment like «взять конем».
+        prior_unanchored_victim = (
+            len(prior.signature) == 2
+            and prior.signature[0].kind is TokenKind.CAPTURE
+            and prior.signature[1].kind is TokenKind.CAPTURED_PIECE
+        )
+        fresh_non_capture = (
+            not starts_with_capture
+            and not current_move.en_passant
+            and not contains_multiple_moves(normalized)
+            and _MOVE_SEQUENCE.search(normalized.text) is None
+        )
+        if fresh_non_capture and current_move.destination is not None:
+            if prior_failed_full and (
+                current_move.source is not None
+                or (
+                    current_move.piece is not None
+                    and prior_move.piece is not None
+                    and current_move.piece != prior_move.piece
+                )
+            ):
+                return None
+            if prior_unanchored_victim and current_move.source is not None and current_move.piece is not None:
+                restate = resolve(normalized, board)
+                if restate.status is ResolutionStatus.RESOLVED and restate.move is not None:
+                    move = chess.Move.from_uci(restate.move)
+                    if _matches_prior_constraints(board, move, prior_move, prior_has_capture, prior_has_ep):
+                        return _from_resolution(normalized, restate, board, confidence_threshold)
+                    # Contradicts the earlier victim/capture claim: ask yes/no on the fresh move
+                    # instead of silently dropping the claim or looping on the stale prompt.
+                    return RoutedCommand(
+                        CommandKind.CLARIFY,
+                        normalized,
+                        resolution=restate,
+                        clarification=PendingClarification(heard=normalized.text, candidates=(restate.move,)),
+                    )
+                return None
     if (
         not constrained_continuation
         and prior_move.piece is not None
@@ -2145,19 +2211,23 @@ def _complete_pending_move(
     else:
         combined = normalize(f"{prior.text} {normalized.text}")
     if constrained_continuation:
-        # Evaluate an independently complete, non-capture-leading restatement
-        # before concatenation so «слон c4 берет» -> «слон берет пешку f7» does
-        # not glue «берет слон» into a contradictory victim. When `prior` ended
-        # with a capture verb, a bare «слона f7» fragment names a victim rather
-        # than the attacker, so standalone restatement requires an explicit
-        # capture verb or full source+destination coordinates.
+        # Evaluate an independently complete restatement before concatenation so
+        # «слон c4 берет» -> «слон берет пешку f7» or «слон c4» -> «съешь слоном
+        # на f7» does not glue duplicate attackers into a contradictory move. When
+        # `prior` ended with a capture verb, a bare «слона f7» fragment names a
+        # victim rather than the attacker, so standalone restatement requires an
+        # explicit capture verb or full source+destination coordinates.
         complete_restatement = (
-            not starts_with_capture
-            and not contains_multiple_moves(normalized)
+            not contains_multiple_moves(normalized)
             and current_move.destination is not None
             and (
-                (current_move.source is not None)
-                or (current_move.piece is not None and (not prior_ends_with_capture or current_has_capture))
+                (not starts_with_capture and current_move.source is not None)
+                or (
+                    not starts_with_capture
+                    and current_move.piece is not None
+                    and (not prior_ends_with_capture or current_has_capture)
+                )
+                or (starts_with_capture and current_move.piece is not None and has_instrumental_attacker(normalized))
             )
         )
         if complete_restatement:
@@ -2457,6 +2527,67 @@ def _collapse_repeated_piece(normalized: Normalized, board: chess.Board) -> Norm
     if chess.Move(source_sq, dest_sq) not in board.legal_moves:
         return None
     return replace(normalized, signature=(p1.signature[0], s1.signature[0], s2.signature[0]))
+
+
+_REPEATED_SQUARE_PATTERN = re.compile(
+    rf"^(?:(?:мой ход|ход|давай) )?(?:(?P<piece>{_PIECE_RE}) )?"
+    r"(?P<s1>[a-zа-я0-9]+(?: [a-zа-я0-9]+)?) (?:на )?"
+    r"(?P<s2>[a-zа-я0-9]+(?: [a-zа-я0-9]+)?) (?:на )?"
+    r"(?P<s3>[a-zа-я0-9]+(?: [a-zа-я0-9]+)?)(?: пожалуйста)?$"
+)
+
+
+def _collapse_repeated_square(normalized: Normalized, board: chess.Board) -> Normalized | None:
+    """Collapse «f 3 на f 3 на е 5» to one move only on strict positive A [на] A [на] B grammar and legality."""
+    stripped = strip_vocatives(normalized.text)
+    if normalize(stripped).unknown_words:
+        return None
+    if any(
+        token.kind in (TokenKind.CAPTURE, TokenKind.CAPTURED_PIECE, TokenKind.EN_PASSANT, TokenKind.PROMOTION)
+        for token in normalized.signature
+    ):
+        return None
+    squares = [token for token in normalized.signature if token.kind is TokenKind.SQUARE]
+    if len(squares) != 3:
+        return None
+    match = _REPEATED_SQUARE_PATTERN.fullmatch(stripped)
+    if match is None:
+        return None
+    s1 = normalize(match.group("s1"))
+    s2 = normalize(match.group("s2"))
+    s3 = normalize(match.group("s3"))
+    if any(part.unknown_words or len(part.signature) != 1 for part in (s1, s2, s3)):
+        return None
+    if any(part.signature[0].kind is not TokenKind.SQUARE for part in (s1, s2, s3)):
+        return None
+    if s1.signature[0].value != s2.signature[0].value or s1.signature[0].value == s3.signature[0].value:
+        return None
+    piece_raw = match.group("piece")
+    piece_token = None
+    if piece_raw is not None:
+        piece_norm = normalize(piece_raw)
+        if (
+            piece_norm.unknown_words
+            or len(piece_norm.signature) != 1
+            or piece_norm.signature[0].kind is not TokenKind.PIECE
+        ):
+            return None
+        piece_token = piece_norm.signature[0]
+    source_sq = chess.parse_square(s1.signature[0].value)
+    dest_sq = chess.parse_square(s3.signature[0].value)
+    mover = board.piece_at(source_sq)
+    if mover is None or mover.color != board.turn:
+        return None
+    if piece_token is not None and mover.symbol().upper() != piece_token.value:
+        return None
+    if chess.Move(source_sq, dest_sq) not in board.legal_moves:
+        return None
+    collapsed_sig = (
+        (piece_token, s1.signature[0], s3.signature[0])
+        if piece_token is not None
+        else (s1.signature[0], s3.signature[0])
+    )
+    return replace(normalized, signature=collapsed_sig)
 
 
 def contains_multiple_moves(normalized: Normalized) -> bool:

@@ -83,6 +83,7 @@ class RecognizedMove:
                 self.source_rank,
                 self.destination,
                 self.promotion,
+                self.captured_piece,
                 self.en_passant,
                 self.castle_short,
                 self.castle_long,

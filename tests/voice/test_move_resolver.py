@@ -26,6 +26,7 @@ from yura_chess.application.command_router import (
     route,
 )
 from yura_chess.domain.preferences import BoardOrientation, DetailLevel, NotationStyle, PauseStyle
+from yura_chess.presentation.position_speech import PositionQuery, answer_position_query
 from yura_chess.presentation.response_composer import HARDER_REMATCH_COMMAND, NEXT_STEP_PROMPT
 from yura_chess.voice.move_resolver import recognize, resolve
 from yura_chess.voice.normalizer import normalize
@@ -3474,3 +3475,193 @@ def test_opponent_past_move_question_with_trailing_move_description_does_not_exe
 
     assert routed.kind is CommandKind.POSITION_QUERY
     assert routed.move is None
+
+
+def test_failed_full_or_unanchored_capture_prior_does_not_trap_fresh_replacements() -> None:
+    king_rook_board = chess.Board("4k3/8/8/8/8/2rK4/1P6/8 w - - 0 1")
+    misheard_knight = route("мой ход конь d 3 берет ладью на c 3", king_rook_board)
+    assert misheard_knight.kind is CommandKind.CLARIFY and misheard_knight.clarification is not None
+
+    fixed_king = route("король d 3 берет ладью на c 3", king_rook_board, pending=misheard_knight.clarification)
+    assert fixed_king.kind is CommandKind.MOVE and fixed_king.move == "d3c3"
+
+    fixed_pawn = route("пешка b 2 берет ладью на c 3", king_rook_board, pending=misheard_knight.clarification)
+    assert fixed_pawn.kind is CommandKind.MOVE and fixed_pawn.move == "b2c3"
+
+    rook_knight_board = chess.Board("4k3/7p/8/3p4/8/2N5/8/4K2R w - - 0 1")
+    wrong_bishop = route("слон h 1 берет пешку на h 7", rook_knight_board)
+    assert wrong_bishop.kind is CommandKind.CLARIFY and wrong_bishop.clarification is not None
+
+    knight_take = route("конь c 3 берет пешку на d 5", rook_knight_board, pending=wrong_bishop.clarification)
+    assert knight_take.kind is CommandKind.MOVE and knight_take.move == "c3d5"
+
+    knight_short = route("конь на d 5", rook_knight_board, pending=wrong_bishop.clarification)
+    assert knight_short.kind is CommandKind.MOVE and knight_short.move == "c3d5"
+
+    rook_take = route("ладья h 1 на h 7 берет пешку", rook_knight_board, pending=wrong_bishop.clarification)
+    assert rook_take.kind is CommandKind.MOVE and rook_take.move == "h1h7"
+
+    capture_board = chess.Board("4k3/8/8/8/8/7N/5r2/4K3 w - - 0 1")
+    unanchored = route("съесть ладью", capture_board)
+    assert unanchored.kind is CommandKind.CLARIFY and unanchored.clarification is not None
+
+    knight_take_rook = route("конь h 3 f 2", capture_board, pending=unanchored.clarification)
+    assert knight_take_rook.kind is CommandKind.MOVE and knight_take_rook.move == "h3f2"
+
+    check_board = chess.Board("4k3/8/8/8/8/7N/4r3/4K3 w - - 0 1")
+    unanchored_in_check = route("съесть ладью", check_board)
+    assert unanchored_in_check.kind is CommandKind.CLARIFY and unanchored_in_check.clarification is not None
+    illegal_in_check = route("конь h 3 f 2", check_board, pending=unanchored_in_check.clarification)
+    assert illegal_in_check.kind is CommandKind.ILLEGAL_MOVE
+    assert illegal_in_check.explanation is not None
+
+    # Contradicting an unanchored victim claim asks yes/no on the fresh candidate instead of silently playing it.
+    split_bishop = chess.Board("4k3/5p2/6P1/8/2B5/8/8/4K3 w - - 0 1")
+    unanchored_rook = route("съесть ладью", split_bishop)
+    assert unanchored_rook.kind is CommandKind.CLARIFY and unanchored_rook.clarification is not None
+    contradict_victim = route("слон c 4 f 7", split_bishop, pending=unanchored_rook.clarification)
+    assert contradict_victim.kind is CommandKind.CLARIFY
+    assert contradict_victim.move is None
+    assert contradict_victim.clarification is not None
+    assert contradict_victim.clarification.candidates == ("c4f7",)
+
+    start_board = chess.Board()
+    unanchored_start = route("съесть ладью", start_board)
+    assert unanchored_start.kind is CommandKind.CLARIFY and unanchored_start.clarification is not None
+    contradict_quiet = route("конь g 1 f 3", start_board, pending=unanchored_start.clarification)
+    assert contradict_quiet.kind is CommandKind.CLARIFY
+    assert contradict_quiet.move is None
+    assert contradict_quiet.clarification is not None
+    assert contradict_quiet.clarification.candidates == ("g1f3",)
+
+    # An instrumental attacker prior («взять конём») must never drop its capture constraint to play quiet g1f3.
+    attacker_prior = route("взять конём", start_board)
+    assert attacker_prior.kind is CommandKind.CLARIFY and attacker_prior.clarification is not None
+    quiet_after_attacker = route("конь g 1 f 3", start_board, pending=attacker_prior.clarification)
+    assert quiet_after_attacker.kind is not CommandKind.MOVE and quiet_after_attacker.move is None
+
+    # Split-turn instrumental attacker restatement («слон c4» -> «съешь слоном на f7»,
+    # «конь f3» -> «берет конем на e5») stays compatible and executes, while ambiguous
+    # victim noun («конь f3» -> «берет черную лошадь на e5») still checks the victim.
+    bishop_prior = route("слон c 4", split_bishop)
+    assert bishop_prior.kind is CommandKind.CLARIFY and bishop_prior.clarification is not None
+    instrumental_take = route("съешь слоном на f 7", split_bishop, pending=bishop_prior.clarification)
+    assert instrumental_take.kind is CommandKind.MOVE and instrumental_take.move == "c4f7"
+
+    knight_board = chess.Board("r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 0 1")
+    knight_prior = route("конь f 3", knight_board)
+    assert knight_prior.kind is CommandKind.CLARIFY and knight_prior.clarification is not None
+    assert route("берет конем на e 5", knight_board, pending=knight_prior.clarification).move == "f3e5"
+    assert route("берет пешку на e 5", knight_board, pending=knight_prior.clarification).move == "f3e5"
+    wrong_horse = route("берет черную лошадь на e 5", knight_board, pending=knight_prior.clarification)
+    assert wrong_horse.kind is CommandKind.ILLEGAL_MOVE and wrong_horse.move is None
+
+    # Inherited capture continuations with alternative/refusal markers never execute.
+    knight_cap_prior = route("конь f 3 забирает", knight_board)
+    assert knight_cap_prior.kind is CommandKind.CLARIFY and knight_cap_prior.clarification is not None
+    assert route("пешку e 5", knight_board, pending=knight_cap_prior.clarification).move == "f3e5"
+    for blocked_cont in ("пешку e 5 или нет", "пешку e 5 не хочу"):
+        cont = route(blocked_cont, knight_board, pending=knight_cap_prior.clarification)
+        assert cont.kind is CommandKind.UNKNOWN and cont.move is None, blocked_cont
+
+
+def test_expanded_capture_verbs_and_leading_capture_and_question_guards() -> None:
+    split_board = chess.Board("r1bqkbnr/pppp1ppp/2n3P1/4p3/2B1P3/5N2/PPPP1P1P/RNBQK2R w KQkq - 0 1")
+    for phrase in (
+        "слон c 4 забирает пешку f 7",
+        "слон c 4 ест пешку f 7",
+        "слон c 4 съедает пешку f 7",
+        "слон c 4 забирает твою пешку на f 7",
+        "съешь слоном f 7",
+    ):
+        routed = route(phrase, split_board)
+        assert routed.kind is CommandKind.MOVE and routed.move == "c4f7", phrase
+
+    ambiguous_victim = route("съешь пешку f 7", split_board)
+    assert ambiguous_victim.kind is CommandKind.CLARIFY
+    assert ambiguous_victim.clarification is not None
+    assert set(ambiguous_victim.clarification.candidates) == {"c4f7", "g6f7"}
+
+    for rejected_victim in ("бью слона f 7", "бью белую пешку f 7"):
+        routed = route(rejected_victim, split_board)
+        assert routed.kind is not CommandKind.MOVE and routed.move is None, rejected_victim
+
+    for guarded in (
+        "как слон c 4 ест пешку f 7",
+        "почему слон c 4 ест пешку f 7",
+        "если слон c 4 ест пешку f 7",
+        "что если слон c 4 ест пешку f 7",
+        "слон c 4 может забрать пешку f 7",
+        "можно слоном c 4 забрать пешку f 7",
+        "слон c 4 не сможет забрать пешку f 7",
+        "слоном c 4 нельзя забрать пешку f 7",
+        "слон c 4 забирает пешку f 7 или лучше подождать",
+        "скажи как слон c 4 ест пешку f 7",
+        "слон c 4 ест пешку f 7 или нет",
+        "не хочу слоном c 4 забрать пешку f 7",
+        "слон c 4 не может забрать пешку f 7",
+        "алиса как слон c 4 забирает пешку f 7",
+        "слон c 4 не ест пешку f 7",
+        "слон c 4 ест не пешку f 7",
+        "слон c 4 не забирает пешку f 7",
+    ):
+        routed = route(guarded, split_board)
+        assert routed.kind is CommandKind.UNKNOWN and routed.move is None, guarded
+
+    straight_pawn = route("пешка ж 5 съедает пешку ж 6", chess.Board("4k3/8/6p1/6P1/8/8/8/4K3 w - - 0 1"))
+    assert straight_pawn.kind is CommandKind.ILLEGAL_MOVE
+    assert straight_pawn.explanation is not None
+
+
+def test_stuttered_capture_promotion_on_last_rank_does_not_claim_wrong_rank() -> None:
+    board = chess.Board("1n2k3/2P5/8/8/8/8/8/4K3 w - - 0 1")
+
+    routed = route("пешка берет пешка с c 7 берет коня на b 8 и превращается в ферзя", board)
+
+    assert routed.kind is CommandKind.CLARIFY
+    assert routed.move is None
+    assert routed.explanation is None
+
+
+def test_repeated_source_square_collapse_and_history_routing() -> None:
+    board = chess.Board("r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 0 1")
+    for stutter, expected in (
+        ("f 3 на f 3 на е 5", "f3e5"),
+        ("f 3 f 3 на е 5", "f3e5"),
+        ("конь f 3 на f 3 на е 5", "f3e5"),
+        ("алиса c 4 на c 4 на f 7", "c4f7"),
+    ):
+        routed = route(stutter, board)
+        assert routed.kind is CommandKind.MOVE and routed.move == expected, stutter
+
+    for non_stutter in (
+        "f 3 и f 3 е 5",
+        "f 3 на е 5 на е 5",
+        "f 3 на е 5 на f 3",
+        "c 4 на c 4 на f 7 на e 6",
+    ):
+        routed = route(non_stutter, board)
+        assert routed.kind is CommandKind.CLARIFY and routed.move is None, non_stutter
+
+    pending_prior = route("слон c 4", board).clarification
+    assert pending_prior is not None
+    assert route("f 3 на f 3 на е 5", board, pending=pending_prior).kind is CommandKind.CLARIFY
+
+    hist_board = chess.Board()
+    hist_board.push_uci("e2e4")
+    hist_board.push_uci("e7e5")
+    for history_q in ("алиса какие ходы уже сделаны", "какие ходы сделаны", "а какие ходы были сыграны"):
+        routed = route(history_q, hist_board)
+        assert routed.kind is CommandKind.POSITION_QUERY, history_q
+        assert answer_position_query(history_q, hist_board).query is PositionQuery.MOVE_SCOPE
+
+    for coaching_q in (
+        "какие ходы хорошие",
+        "какие ходы можно сделать",
+        "какие ходы были сделаны после e2 e4",
+        "алиса какие ходы уже сделаны после е2 е4",
+    ):
+        routed = route(coaching_q, chess.Board())
+        assert routed.kind is CommandKind.TRAINING and routed.training is not None, coaching_q
+        assert routed.move is None
+        assert routed.training.question is TrainingQuestion.CANDIDATES

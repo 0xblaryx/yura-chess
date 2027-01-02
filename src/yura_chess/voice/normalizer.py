@@ -149,7 +149,42 @@ _FUNCTION_WORD_FILES = frozenset({"а", "с", "е", "и"})
 _GLUE_AMBIGUOUS_FILES = _FUNCTION_WORD_FILES | {"б", "ж", "же"}
 
 _CAPTURES = frozenset(
-    {"бьет", "бей", "бьем", "берет", "бери", "взять", "взял", "бьют", "съесть", "съел", "руби", "рубит"}
+    {
+        "бьет",
+        "бей",
+        "бьем",
+        "бью",
+        "бьют",
+        "берет",
+        "бери",
+        "беру",
+        "взять",
+        "взял",
+        "возьму",
+        "забирает",
+        "забираю",
+        "забрать",
+        "забрал",
+        "забери",
+        "ест",
+        "съедает",
+        "съедаю",
+        "съесть",
+        "съел",
+        "съешь",
+        "руби",
+        "рубит",
+        "рублю",
+    }
+)
+
+# Unambiguously accusative piece nouns name the victim even when a capture verb
+# opens the utterance («съешь пешку f7», «бью слона f7», «съесть ладью»);
+# instrumental forms («съешь ферзем на b8», «слон c4» -> «съешь слоном на f7»)
+# always name the moving piece, never the victim.
+_ACCUSATIVE_VICTIM_PIECES = frozenset({"пешку", "коня", "слона", "ладью", "ферзя", "королеву", "короля"})
+_INSTRUMENTAL_ATTACKER_PIECES = frozenset(
+    {"пешкой", "конем", "слоном", "ладьей", "ферзем", "королевой", "королем", "лошадью"}
 )
 
 _PROMOTIONS = frozenset(
@@ -310,6 +345,11 @@ def strip_vocative_once(words: tuple[str, ...]) -> str | None:
     return " ".join(trimmed) if named and trimmed else None
 
 
+def has_instrumental_attacker(normalized: Normalized) -> bool:
+    """Whether `normalized` explicitly names an attacking piece in instrumental case («слоном», «конем»)."""
+    return any(word in _INSTRUMENTAL_ATTACKER_PIECES for word in normalized.words)
+
+
 def strip_vocatives(text: str) -> str:
     """Strip repeated leading/trailing vocatives using the canonical address grammar."""
     stripped = text
@@ -427,22 +467,25 @@ def _tokenize(words: tuple[str, ...], lowered: str) -> tuple[Signature, tuple[st
             continue
         if word in _PIECES:
             # Piece right after an unnegated capture verb (with at most one
-            # explicit color/ownership modifier like «черную») names the victim,
-            # once an attacker or source was already spoken.
+            # explicit color/ownership modifier like «черную») names the victim
+            # once an attacker/source was spoken, or whenever the piece noun is
+            # unambiguously accusative («съешь пешку f7», «бью слона f7»).
             modifier = (
                 words[index - 1]
                 if index >= 2 and words[index - 1] in _VICTIM_MODIFIERS and words[index - 2] in _CAPTURES
                 else None
             )
             directly_after_capture = (index > 0 and words[index - 1] in _CAPTURES) or modifier is not None
+            has_prior_attacker = any(
+                token.kind in (TokenKind.PIECE, TokenKind.SQUARE, TokenKind.FILE, TokenKind.RANK)
+                for token in tokens[:-1]
+            )
             is_captured_victim = (
                 bool(tokens)
                 and tokens[-1].kind is TokenKind.CAPTURE
                 and directly_after_capture
-                and any(
-                    token.kind in (TokenKind.PIECE, TokenKind.SQUARE, TokenKind.FILE, TokenKind.RANK)
-                    for token in tokens[:-1]
-                )
+                and word not in _INSTRUMENTAL_ATTACKER_PIECES
+                and (has_prior_attacker or word in _ACCUSATIVE_VICTIM_PIECES)
             )
             if is_captured_victim:
                 color_prefix = (
